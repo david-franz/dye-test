@@ -6,14 +6,16 @@ import type {
   CheckpointRef,
   KeyContext,
   KeyValue,
+  LookupCheckpoint,
   LookupQuery,
+  NeverOptions,
   Observation,
-  ObservationMatcher,
   PutOptions,
   PutResult,
   ReachOptions,
   Resolved,
   SourceRef,
+  TapCheckpoint,
 } from '../adapters'
 import { createAdapterContext, isCheckpointRef, isSourceRef, requestMidpoint } from '../adapters'
 import type { Fixture, FixtureContext, Json } from '../cleanup/fixture'
@@ -22,20 +24,31 @@ import { CleanupRegistry } from '../cleanup/registry'
 import { DEFAULTS } from '../defaults'
 import {
   appendToMessage,
+  DyeAssertionError,
   DyeCleanupError,
   DyeConfigError,
   DyeError,
+  DyeTapError,
   DyeTimeoutError,
   errorSummary,
 } from '../errors'
 import type { CheckpointMap, Flow, NoRefs, SourceMap } from '../flow'
 import { createLogger, type Logger } from '../log'
-import { describeMismatches, findMismatches } from '../match/matcher'
+import { show } from '../match/matcher'
+import { formatPath, parsePath } from '../match/path'
 import type { EnvInfo, Vars } from '../ports'
+import {
+  collectMatches,
+  describeMiss,
+  ensureCovered,
+  mismatch,
+  type TapRunState,
+} from '../taps/observe'
+import type { TapInfo, TapService } from '../taps/types'
 import { type Clock, systemClock } from '../time/clock'
 import { type Duration, formatDuration, parseDuration } from '../time/duration'
 import { type CleanupOutcome, colorEnabled, formatRun, type RunSummary } from '../trace/format'
-import { Trace } from '../trace/trace'
+import { Trace, type TraceEntry } from '../trace/trace'
 import { describeExchange, ExchangeRecorder, type HttpExchange } from './exchanges'
 import { createRunId, type DyeSpec, defaultOwner, generateDye, sanitizeOwner } from './ids'
 import { PollTimeout, poll } from './poll'
@@ -70,11 +83,26 @@ export interface Run<S extends SourceMap = NoRefs, C extends CheckpointMap = NoR
     payload: unknown,
     options?: PutOptions,
   ): Promise<PutResult>
+  /**
+   * Opens a tap and waits until it's live (spec §7.5). Flow taps open by themselves; ad-hoc tap
+   * checkpoints need this before the fixture or put that produces their message.
+   */
+  tap(checkpoint: (keyof C & string) | CheckpointRef): Promise<void>
   /** Waits until the dye reaches a checkpoint, and returns what was seen there (spec §7.5). */
   reach(
     checkpoint: (keyof C & string) | CheckpointRef,
-    options?: ReachOptions,
+    options?: ReachOptions & { count?: undefined },
   ): Promise<Observation>
+  /** With `count`, waits for that many distinct observations and returns them all. */
+  reach(
+    checkpoint: (keyof C & string) | CheckpointRef,
+    options: ReachOptions & { count: number },
+  ): Promise<Observation[]>
+  /**
+   * Passes if nothing matching reaches the checkpoint within `within` (spec §7.6). Pair it with a
+   * `reach` on something that should arrive, to prove the observation path works.
+   */
+  never(checkpoint: (keyof C & string) | CheckpointRef, options: NeverOptions): Promise<void>
   step<T>(label: string, fn: () => Promise<T> | T): Promise<T>
   sleep(duration: Duration): Promise<void>
   eventually<T>(
@@ -145,6 +173,10 @@ export interface RunInit {
   cleanupTimeout?: Duration
   /** Print the trace for passing runs too (spec §14). Failures always carry it. */
   printTrace?: 'always' | 'failures'
+  /** Hosts the run's taps (spec §9). Without it, tap checkpoints can't be used. */
+  taps?: TapService
+  /** How far before the run's start its tap window begins. Default 5s (spec §7.5). */
+  tapLead?: Duration
   log?: Logger
   clock?: Clock
   print?: (text: string) => void
@@ -175,6 +207,11 @@ class RunContext implements Run {
   readonly #flow: Flow | undefined
   readonly #adapters: AdapterSession
   readonly #marker: boolean
+  readonly #taps: TapService | undefined
+  readonly #leadMs: number
+  readonly startedAt: number
+  #firstActionAt: number | undefined
+  #tapState: TapRunState | undefined
   #phase: 'body' | 'cleanup' = 'body'
 
   constructor(init: RunInit, clock: Clock) {
@@ -184,6 +221,10 @@ class RunContext implements Run {
     this.short = short
     this.name = init.name
     this.#clock = clock
+    this.startedAt = clock.now()
+    this.#taps = init.taps
+    this.#leadMs =
+      init.tapLead !== undefined ? parseDuration(init.tapLead, 'tapLead') : DEFAULTS.taps.leadMs
     this.#dyeSpec = init.dyeSpec
     this.#withinMs =
       init.within !== undefined ? parseDuration(init.within, 'within') : DEFAULTS.withinMs
@@ -283,6 +324,7 @@ class RunContext implements Run {
     const entry = this.trace.begin('fixture', fixture.name, `create ${fixture.name}`)
     let data: D
     try {
+      this.#markAction()
       data = await fixture.create(
         { ...this.context(), run: this, fixtures: { ...this.#fixtures } },
         params as P,
@@ -327,6 +369,7 @@ class RunContext implements Run {
       entry.label = `put ${ref.service} ${target.name}`
       const key = options.key ?? (ref.key !== undefined ? this.#evaluateKey(ref.key) : undefined)
       started = this.#clock.now()
+      this.#markAction()
       outcome = await ref.source.put(this.#adapterContext('body'), target, {
         payload,
         options: { ...options, ...(key !== undefined ? { key } : {}) },
@@ -361,11 +404,19 @@ class RunContext implements Run {
     return { id: entry.id, at, meta: outcome.meta }
   }
 
+  reach(
+    checkpoint: string | CheckpointRef,
+    options?: ReachOptions & { count?: undefined },
+  ): Promise<Observation>
+  reach(
+    checkpoint: string | CheckpointRef,
+    options: ReachOptions & { count: number },
+  ): Promise<Observation[]>
   async reach(
     checkpoint: string | CheckpointRef,
     options: ReachOptions = {},
-  ): Promise<Observation> {
-    const { ref, name } = this.#lookupCheckpoint(checkpoint)
+  ): Promise<Observation | Observation[]> {
+    const { ref, name } = this.#lookupCheckpoint(checkpoint, 'reach')
     const spec = ref.checkpoint
     const raw = this.#nameOf(ref)
     const id = options.id ?? name ?? shortName(raw)
@@ -376,30 +427,39 @@ class RunContext implements Run {
       `${ref.service} ${shortName(raw)}`,
       after ? { after } : {},
     )
-    const withinMs =
-      options.within !== undefined ? parseDuration(options.within, 'within') : this.#withinMs
-    let lastState: string | undefined
-
     try {
-      if (spec.kind === 'tap') {
+      const withinMs =
+        options.within !== undefined ? parseDuration(options.within, 'within') : this.#withinMs
+      if (options.count !== undefined && (!Number.isInteger(options.count) || options.count < 1)) {
         throw new DyeConfigError(
-          `run.reach on ${ref.service} checkpoints needs taps, which arrive in M3. DynamoDB and S3 checkpoints work now.`,
+          `count must be a whole number of at least 1, got ${options.count}.`,
         )
       }
-      checkLookupOptions(options)
-      const target = await this.#resolve(ref, raw)
-      entry.label = `${ref.service} ${target.name}`
-      const key = options.key ?? this.#evaluateKey(spec.key)
-      const match = options.match ?? spec.options.match
-      const query: LookupQuery = {
-        key,
-        withBody: typeof match === 'function' || (isRecord(match) && 'body' in match),
-        ...(spec.options.decode !== undefined ? { decode: spec.options.decode } : {}),
-        ...(spec.options.timestampFrom !== undefined
-          ? { timestampFrom: spec.options.timestampFrom }
-          : {}),
-      }
+      const found =
+        spec.kind === 'tap'
+          ? await this.#reachTap(entry, ref, spec, raw, options, withinMs, id)
+          : [await this.#reachLookup(entry, ref, spec, raw, options, withinMs, id)]
+      return options.count !== undefined ? found : (found[0] as Observation)
+    } catch (error) {
+      if (entry.status === 'running') this.trace.fail(entry, errorSummary(error, 3))
+      throw error
+    }
+  }
 
+  async #reachLookup(
+    entry: TraceEntry,
+    ref: CheckpointRef,
+    spec: LookupCheckpoint,
+    raw: string,
+    options: ReachOptions,
+    withinMs: number,
+    id: string,
+  ): Promise<Observation> {
+    checkLookupOptions(options)
+    const { target, query, match } = await this.#lookupQuery(ref, spec, raw, options)
+    entry.label = `${ref.service} ${target.name}`
+    let lastState: string | undefined
+    try {
       const success = await poll(
         async () => {
           const result = await spec.adapter.lookup(this.#adapterContext('body'), target, query)
@@ -423,18 +483,7 @@ class RunContext implements Run {
           }
           return { observation, ownTime: at !== undefined }
         },
-        {
-          withinMs,
-          intervalMs:
-            options.interval !== undefined
-              ? parseDuration(options.interval, 'interval')
-              : undefined,
-          backoff: DEFAULTS.lookupBackoff,
-          clock: this.#clock,
-          signal: this.signal,
-          // Not-yet is the normal case; a permissions or configuration error won't fix itself.
-          fatal: (error) => error instanceof DyeError,
-        },
+        this.#lookupPoll(options, withinMs),
       )
       const { observation, ownTime } = success.value
       if (!ownTime) {
@@ -449,10 +498,7 @@ class RunContext implements Run {
       this.trace.succeed(entry, observation.at)
       return observation
     } catch (error) {
-      if (!(error instanceof PollTimeout)) {
-        this.trace.fail(entry, errorSummary(error, 3))
-        throw error
-      }
+      if (!(error instanceof PollTimeout)) throw error
       entry.detail.attempts = error.attempts
       const lines = [
         `not reached within ${formatDuration(withinMs)} (${error.attempts} ${error.attempts === 1 ? 'try' : 'tries'})`,
@@ -466,6 +512,326 @@ class RunContext implements Run {
       throw new DyeTimeoutError(`reach "${id}" ${lines.join('\n')}`, {
         cause: error.lastError,
       })
+    }
+  }
+
+  async #reachTap(
+    entry: TraceEntry,
+    ref: CheckpointRef,
+    spec: TapCheckpoint,
+    raw: string,
+    options: ReachOptions,
+    withinMs: number,
+    id: string,
+  ): Promise<Observation[]> {
+    checkTapOptions(options)
+    const { info, path, value } = await this.#openTap(ref, spec, raw, options)
+    entry.label = info.label
+    const state = this.#state()
+    await ensureCovered(state, info)
+    const count = options.count ?? 1
+    const outcome = await collectMatches(state, {
+      checkpoint: id,
+      tapId: info.tapId,
+      path,
+      value,
+      match: options.match ?? spec.options.match,
+      count,
+      deadline: this.#clock.now() + withinMs,
+    })
+    entry.detail.matched = outcome.matched.length
+    if (outcome.nearMisses.length > 0) entry.detail.nearMisses = outcome.nearMisses.length
+    if (!outcome.timedOut) {
+      const observations = outcome.matched.slice(0, count)
+      this.trace.succeed(entry, observations.at(-1)?.at)
+      return observations
+    }
+    const diagnosis = await state.taps.diagnose({
+      tapId: info.tapId,
+      path,
+      value,
+      windowStart: this.startedAt - this.#leadMs,
+      dyes: Object.values(this.#dyes),
+    })
+    const lines = [
+      `not reached within ${formatDuration(withinMs)}`,
+      ...describeMiss(state, diagnosis, outcome, { path, count }),
+    ]
+    this.trace.fail(entry, lines.join('\n'), 'timeout')
+    throw new DyeTimeoutError(`reach "${id}" ${lines.join('\n')}`)
+  }
+
+  async never(checkpoint: string | CheckpointRef, options: NeverOptions): Promise<void> {
+    const { ref, name } = this.#lookupCheckpoint(checkpoint, 'never')
+    const spec = ref.checkpoint
+    const raw = this.#nameOf(ref)
+    const id = options?.id ?? name ?? shortName(raw)
+    const entry = this.trace.begin('never', id, `${ref.service} ${shortName(raw)}`)
+    try {
+      if (options?.within === undefined) {
+        throw new DyeConfigError(
+          'never needs within: how long nothing should arrive, e.g. { within: "5s" }.',
+        )
+      }
+      const withinMs = parseDuration(options.within, 'within')
+      entry.detail.withinMs = withinMs
+      if (spec.kind === 'tap') await this.#neverTap(entry, ref, spec, raw, options, withinMs, id)
+      else await this.#neverLookup(entry, ref, spec, raw, options, withinMs, id)
+      this.trace.succeed(entry)
+    } catch (error) {
+      if (entry.status === 'running') this.trace.fail(entry, errorSummary(error, 3))
+      throw error
+    }
+  }
+
+  async #neverTap(
+    entry: TraceEntry,
+    ref: CheckpointRef,
+    spec: TapCheckpoint,
+    raw: string,
+    options: NeverOptions,
+    withinMs: number,
+    id: string,
+  ): Promise<void> {
+    checkTapOptions(options)
+    const { info, path, value } = await this.#openTap(ref, spec, raw, options)
+    entry.label = info.label
+    const state = this.#state()
+    try {
+      await ensureCovered(state, info)
+    } catch (error) {
+      if (!(error instanceof DyeTapError)) throw error
+      throw new DyeTapError(`never "${id}" is inconclusive: ${error.message}`, { cause: error })
+    }
+    const from = this.#firstActionAt ?? this.#clock.now()
+    const outcome = await collectMatches(state, {
+      checkpoint: id,
+      tapId: info.tapId,
+      path,
+      value,
+      match: options.match ?? spec.options.match,
+      count: 1,
+      deadline: this.#clock.now() + withinMs,
+    })
+    const seen = outcome.matched[0]
+    if (seen) {
+      const at = seen.at.ms - this.startedAt
+      const lines = [
+        `seen at ${at < 0 ? '' : '+'}${formatDuration(at)}: ${show(seen.body, 120)}`,
+        ...(seen.meta.messageId ? [`message ${String(seen.meta.messageId)}`] : []),
+      ]
+      this.trace.fail(entry, lines.join('\n'))
+      throw new DyeAssertionError(`never "${id}" ${lines.join('\n')}`)
+    }
+    const { stats } = await state.taps.diagnose({
+      tapId: info.tapId,
+      path,
+      value,
+      windowStart: this.startedAt - this.#leadMs,
+      dyes: [],
+    })
+    if (stats.lastErrorAt !== undefined && stats.lastErrorAt >= from) {
+      throw new DyeTapError(
+        `never "${id}" is inconclusive: the tap on ${info.label} failed to read during the window (${stats.lastError ?? 'unknown error'}).`,
+      )
+    }
+  }
+
+  async #neverLookup(
+    entry: TraceEntry,
+    ref: CheckpointRef,
+    spec: LookupCheckpoint,
+    raw: string,
+    options: NeverOptions,
+    withinMs: number,
+    id: string,
+  ): Promise<void> {
+    checkLookupOptions(options)
+    const { target, query, match } = await this.#lookupQuery(ref, spec, raw, options)
+    entry.label = `${ref.service} ${target.name}`
+    let found: Observation | undefined
+    try {
+      const success = await poll(
+        async () => {
+          const result = await spec.adapter.lookup(this.#adapterContext('body'), target, query)
+          if (!result.found) throw new NotYet(result.state ?? 'not found')
+          const { at, ...seen } = result.observation
+          const observation: Observation = {
+            checkpoint: id,
+            ...seen,
+            at: at ?? { ms: this.#clock.now(), clock: 'local', precisionMs: 0, source: 'observed' },
+            observedAt: this.#clock.now(),
+            duplicates: 0,
+          }
+          if (mismatch(match, observation)) throw new NotYet('found, but it does not match')
+          return observation
+        },
+        this.#lookupPoll(options, withinMs),
+      )
+      found = success.value
+    } catch (error) {
+      if (error instanceof PollTimeout) return
+      throw error
+    }
+    const lines = [`found: ${show(found.body ?? found.meta, 120)}`]
+    this.trace.fail(entry, lines.join('\n'))
+    throw new DyeAssertionError(`never "${id}" ${lines.join('\n')}`)
+  }
+
+  async tap(checkpoint: string | CheckpointRef): Promise<void> {
+    const { ref, name } = this.#lookupCheckpoint(checkpoint, 'tap')
+    const spec = ref.checkpoint
+    const raw = this.#nameOf(ref)
+    const entry = this.trace.begin('tap', 'taps', `${ref.service} ${shortName(raw)}`)
+    try {
+      if (spec.kind !== 'tap') {
+        throw new DyeConfigError(
+          `run.tap opens taps, and ${name ?? shortName(raw)} is a ${ref.service} lookup, which needs nothing opened.`,
+        )
+      }
+      const { info } = await this.#openTap(ref, spec, raw, {})
+      entry.label = info.label
+      entry.detail.waitedMs = await ensureCovered(this.#state(), info)
+      this.trace.succeed(entry)
+    } catch (error) {
+      if (entry.status === 'running') this.trace.fail(entry, errorSummary(error, 3))
+      throw error
+    }
+  }
+
+  /**
+   * Opens the flow's taps before the test body runs, and waits until they cover the run (spec
+   * §7.2), so a new SNS subscription's warm-up never hides the run's first message.
+   */
+  async openFlowTaps(): Promise<void> {
+    const flow = this.#flow
+    if (!flow || !this.#taps) return
+    const taps = Object.values(flow.checkpoints).filter((ref) => ref.checkpoint.kind === 'tap')
+    if (taps.length === 0) return
+    let infos: TapInfo[]
+    try {
+      infos = await Promise.all(
+        taps.map(async (ref) => {
+          const { info } = await this.#openTap(
+            ref,
+            ref.checkpoint as TapCheckpoint,
+            this.#nameOf(ref),
+            {},
+          )
+          return info
+        }),
+      )
+    } catch (error) {
+      const entry = this.trace.begin('tap', 'taps', `open taps for flow ${flow.name}`)
+      this.trace.fail(entry, errorSummary(error, 3))
+      throw error
+    }
+    const latest = Math.max(...infos.map((info) => info.coversFrom))
+    if (latest <= this.#clock.now()) return
+    const waiting = infos.filter((info) => info.coversFrom > this.#clock.now())
+    const entry = this.trace.begin(
+      'tap',
+      'taps',
+      `warm up ${waiting.map((info) => info.label).join(', ')}`,
+    )
+    let waited = 0
+    for (const info of infos) waited += await ensureCovered(this.#state(), info)
+    entry.detail.waitedMs = waited
+    this.trace.succeed(entry)
+  }
+
+  /** Resolves, opens and points a tap at what this run needs, and the correlation it waits on. */
+  async #openTap(
+    ref: CheckpointRef,
+    spec: TapCheckpoint,
+    raw: string,
+    options: Pick<ReachOptions, 'correlate' | 'equals' | 'partitionKey'>,
+  ): Promise<{ info: TapInfo; path: string; value: string }> {
+    const taps = this.#taps
+    if (!taps) {
+      throw new DyeConfigError(
+        `${ref.service} checkpoints need a tap host, which dye.run provides. This run has none.`,
+      )
+    }
+    const path = formatPath(parsePath(options.correlate ?? spec.correlate))
+    const value = String(options.equals ?? this.dye)
+    if (spec.options.filter === 'dye-prefix' && !value.startsWith('dye-')) {
+      throw new DyeConfigError(
+        `${ref.service} ${shortName(raw)} uses filter: 'dye-prefix', which only delivers values starting with "dye-", but this reach expects "${value}". Use the default dye format, or drop the filter.`,
+      )
+    }
+    const target = await this.#resolve(ref, raw)
+    const opened = await taps.open(spec.adapter, {
+      service: ref.service,
+      target,
+      options: {
+        correlate: spec.correlate,
+        ...(spec.options.filter !== undefined ? { filter: spec.options.filter } : {}),
+        ...(spec.options.decode !== undefined ? { decode: spec.options.decode } : {}),
+      },
+    })
+    const key =
+      options.partitionKey ??
+      (spec.options.partitionKey !== undefined
+        ? this.#evaluateKey(spec.options.partitionKey)
+        : undefined)
+    const info = await taps.include(
+      opened.tapId,
+      key !== undefined ? { partitionKey: String(key) } : 'all',
+    )
+    return { info, path, value }
+  }
+
+  #state(): TapRunState {
+    const taps = this.#taps
+    if (!taps) throw new DyeConfigError('This run has no tap host.')
+    this.#tapState ??= {
+      runId: this.id,
+      startedAt: this.startedAt,
+      firstActionAt: () => this.#firstActionAt,
+      clock: this.#clock,
+      signal: this.signal,
+      leadMs: this.#leadMs,
+      taps,
+    }
+    return this.#tapState
+  }
+
+  /** Remembers the run's first fixture or put: taps must cover the run from then on. */
+  #markAction(): void {
+    this.#firstActionAt ??= this.#clock.now()
+  }
+
+  async #lookupQuery(
+    ref: CheckpointRef,
+    spec: LookupCheckpoint,
+    raw: string,
+    options: Pick<ReachOptions, 'key' | 'match'>,
+  ): Promise<{ target: Resolved; query: LookupQuery; match: ReachOptions['match'] }> {
+    const target = await this.#resolve(ref, raw)
+    const key = options.key ?? this.#evaluateKey(spec.key)
+    const match = options.match ?? spec.options.match
+    const query: LookupQuery = {
+      key,
+      withBody: typeof match === 'function' || (isRecord(match) && 'body' in match),
+      ...(spec.options.decode !== undefined ? { decode: spec.options.decode } : {}),
+      ...(spec.options.timestampFrom !== undefined
+        ? { timestampFrom: spec.options.timestampFrom }
+        : {}),
+    }
+    return { target, query, match }
+  }
+
+  #lookupPoll(options: Pick<ReachOptions, 'interval'>, withinMs: number) {
+    return {
+      withinMs,
+      intervalMs:
+        options.interval !== undefined ? parseDuration(options.interval, 'interval') : undefined,
+      backoff: DEFAULTS.lookupBackoff,
+      clock: this.#clock,
+      signal: this.signal,
+      // Not-yet is the normal case; a permissions or configuration error won't fix itself.
+      fatal: (error: unknown) => error instanceof DyeError,
     }
   }
 
@@ -494,11 +860,14 @@ class RunContext implements Run {
     return { ref, name: source }
   }
 
-  #lookupCheckpoint(checkpoint: string | CheckpointRef): { ref: CheckpointRef; name?: string } {
+  #lookupCheckpoint(
+    checkpoint: string | CheckpointRef,
+    method: 'reach' | 'never' | 'tap',
+  ): { ref: CheckpointRef; name?: string } {
     if (typeof checkpoint !== 'string') {
       if (!isCheckpointRef(checkpoint)) {
         throw new DyeConfigError(
-          'run.reach needs a checkpoint name from the flow, or a checkpoint such as dynamodb.table(name, { key }).',
+          `run.${method} needs a checkpoint name from the flow, or a checkpoint such as dynamodb.table(name, { key }).`,
         )
       }
       return { ref: checkpoint }
@@ -506,7 +875,7 @@ class RunContext implements Run {
     const flow = this.#flow
     if (!flow) {
       throw new DyeConfigError(
-        `run.reach("${checkpoint}") uses a name, but this run has no flow. Use dye.run(flow, ...), or pass a checkpoint object.`,
+        `run.${method}("${checkpoint}") uses a name, but this run has no flow. Use dye.run(flow, ...), or pass a checkpoint object.`,
       )
     }
     const ref = flow.checkpoints[checkpoint]
@@ -652,8 +1021,8 @@ class RunContext implements Run {
 class NotYet extends Error {}
 
 /** Options that only make sense for taps (spec §7.5). */
-function checkLookupOptions(options: ReachOptions): void {
-  if (options.count !== undefined && options.count !== 1) {
+function checkLookupOptions(options: ReachOptions | NeverOptions): void {
+  if ('count' in options && options.count !== undefined && options.count !== 1) {
     throw new DyeConfigError('count is for taps: a lookup finds one item or object by its key.')
   }
   if (options.correlate !== undefined || options.equals !== undefined) {
@@ -661,25 +1030,22 @@ function checkLookupOptions(options: ReachOptions): void {
       'correlate and equals are for taps: a lookup finds its item or object by key. Use key, or match on what it finds.',
     )
   }
+  if (options.partitionKey !== undefined) {
+    throw new DyeConfigError('partitionKey is for Kinesis taps: it picks the shard to read.')
+  }
+}
+
+/** Options that only make sense for lookups. */
+function checkTapOptions(options: ReachOptions | NeverOptions): void {
+  if (options.key !== undefined || options.interval !== undefined) {
+    throw new DyeConfigError(
+      'key and interval are for lookups: a tap matches messages by correlate and equals as they arrive.',
+    )
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/** Why an observation fails `match`, or undefined if it matches. */
-function mismatch(
-  match: ObservationMatcher | undefined,
-  observation: Observation,
-): string | undefined {
-  if (match === undefined) return undefined
-  if (typeof match === 'function') {
-    return (match as (o: Observation) => boolean)(observation) ? undefined : 'match returned false'
-  }
-  const mismatches = findMismatches(match, observation)
-  return mismatches.length > 0
-    ? describeMismatches(mismatches, 3).replaceAll('\n', '; ')
-    : undefined
 }
 
 /** `arn:aws:kinesis:…:stream/orders-in` → `orders-in`; plain names stay as they are. */
@@ -757,12 +1123,21 @@ export async function executeRun<T, S extends SourceMap = NoRefs, C extends Chec
   try {
     // The context checks names at runtime; the flow's types only narrow what callers may pass.
     const typed = run as unknown as Run<S, C>
-    value = await Promise.race([Promise.resolve().then(() => fn(typed)), timer])
+    const body = async () => {
+      await init.taps?.begin({ runId: run.id, startedAt: run.startedAt })
+      await run.openFlowTaps()
+      return fn(typed)
+    }
+    value = await Promise.race([body(), timer])
   } catch (error) {
     failure = { error }
   } finally {
     stopTimer.abort()
   }
+  // The run's registrations go before cleanup: cleanup never waits on a tap.
+  await init.taps?.end(run.id).catch((error: unknown) => {
+    run.log.debug(`releasing the run's taps failed: ${errorSummary(error)}`)
+  })
 
   run.enterCleanup()
   const cleanup: CleanupOutcome[] = await run.cleanup.runAll({

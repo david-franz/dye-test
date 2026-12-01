@@ -494,6 +494,7 @@ interface ReachOptions {
   key?: Record<string, unknown> | string   // lookup override (DynamoDB key / S3 key)
   within?: Duration
   interval?: Duration               // lookups only: fixed poll interval (§7.7)
+  partitionKey?: string             // Kinesis taps only: read just the shard this key maps to (§9.4)
 }
 
 interface NeverOptions extends Omit<ReachOptions, 'count'> { within: Duration }
@@ -586,7 +587,7 @@ Nothing requires services to read the marker. It is left off when adding it woul
 | Factory | Kind | Matched by | Options | Timestamp |
 | --- | --- | --- | --- | --- |
 | `sns.topic(name, opts)` | tap (§9.3) | value at `correlate` | `correlate` (required), `match`, `filter: 'none' \| 'dye-prefix'`, `decode`, `after` | envelope `Timestamp` (publish time), 1 ms |
-| `kinesis.stream(name, opts)` | tap (§9.4) | value at `correlate` | `correlate` (required), `partitionKey` (shard hint), `match`, `decode`, `after` | `ApproximateArrivalTimestamp`, 1 ms |
+| `kinesis.stream(name, opts)` | tap (§9.4) | value at `correlate` | `correlate` (required), `partitionKey` (shard hint: a key, or a function of the dyes), `match`, `decode`, `after` | `ApproximateArrivalTimestamp`, 1 ms |
 | `dynamodb.table(name, opts)` | lookup | `GetItem(key)` | `key` (required), `match`, `timestampFrom` (path to an item attribute holding a time), `after` | observation time ± poll interval, or `timestampFrom` |
 | `s3.bucket(name, opts)` | lookup | `HeadObject(key)` | `key` (required), `match`, `decode`, `after` | `LastModified`, 1 s |
 | HTTP | lookup via `run.eventually` (§7.7) | | | observation time ± interval |
@@ -614,15 +615,16 @@ interface Observation {
 
 ### 7.5 `reach`
 
-- **What it waits for:** `count` distinct observations (by message id, sequence number or key) whose `correlate` value equals `equals` and which satisfy `match`. It returns them.
+- **What it waits for:** `count` distinct observations (by message id, sequence number or key) whose `correlate` value equals `equals` and which satisfy `match`. It returns one observation, or an array when `count` is given.
+- **Comparing:** correlate values compare as strings, so a numeric dye matches a field holding the number.
 - **Tap window:** for taps, it considers everything the tap buffered from 5 s before run start, not only what arrives after `reach` is called.
 - **Correlated but not matching:** messages that match the dye but fail `match` don't fail the step. `reach` keeps waiting (it may be a different event type) and reports them as near misses if it times out.
 - **Timeout:** throws a `DyeTimeoutError` with near misses (§9.6).
 - **Lookups** find one item or object by its key, so `count` (other than 1), `correlate` and `equals` are a `DyeConfigError` there. An item or object that exists but fails `match` counts as "not yet", and the last mismatch is reported on timeout. A configuration or permissions error ends the step at once rather than being retried.
-- **SNS taps must be live before the run does anything that could produce the message.**
-  - Flow and scenario taps are opened, and waited on, before fixtures are created (§7.2).
+- **Taps must cover the run before it does anything that could produce the message.** Each tap says from when it is sure to see a message: a new SNS subscription from its creation plus warm-up, a reused one from its claim, a Kinesis reader from where its iterators start.
+  - Flow and scenario taps are opened, and waited on, before fixtures are created (§7.2). A wait shows in the trace as a `taps` entry.
   - Ad-hoc checkpoints need `await run.tap(...)` before the fixture or put that triggers them.
-  - `reach` on an SNS tap that went live after the run's first fixture or put fails with an explanation rather than risking a silent miss.
+  - `reach` on a tap that only covers the run from after its first fixture or put fails with a `DyeTapError` that explains why, rather than risking a silent miss. A run that hasn't acted yet just waits for the tap.
   - Kinesis taps read from the past, so they can be opened at any time.
 
 ### 7.6 `never`
@@ -631,7 +633,8 @@ interface Observation {
 
 - **Taps:** the window runs from 5 s before run start until `within` after the step starts. That way a `never` placed late in a test still covers messages that arrived early.
 - **Lookups:** polls for `within`.
-- **Inconclusive:** if a tap wasn't live (past warm-up) for the whole window, the step fails with a `DyeTapError` instead of passing.
+- **Inconclusive:** the step fails with a `DyeTapError` instead of passing if the tap doesn't cover the run from its first fixture or put (as for `reach`, §7.5), or if the tap failed to read during the window.
+- **Trace:** a passing `never` shows as `not seen within 5s`.
 - **Positive control:** docs recommend pairing every `never` with a `reach`, in the same run, on something that should arrive. That proves the observation path works.
 
 ### 7.7 `eventually`
@@ -943,8 +946,11 @@ By default there is one tap host per test process. The tap host:
 - reads each tap continuously and decodes what it receives into observations;
 - indexes observations by (tap, `correlate` path, value), for the values registered by live runs;
 - keeps observations that match no registered value in a ring buffer (default 2 minutes or 5,000 per tap). The buffer is rescanned when a value is registered later, for example one taken from an earlier step's result;
-- detects duplicates;
-- keeps counts for diagnostics: messages seen, matched and throttled.
+- detects duplicates by each observation's key (SNS `MessageId`, Kinesis shard and sequence number);
+- keeps counts for diagnostics: messages seen, matched and throttled;
+- pauses its taps' readers while no run is active, and resumes them when one starts. Nothing is lost, because SQS keeps the messages and Kinesis readers read from the past, and a process with no active run has no long poll keeping it alive.
+
+The run applies `match` and counts observations; the tap host only correlates. That keeps function matchers out of the broker (§9.2).
 
 ### 9.2 Broker
 
@@ -1305,19 +1311,31 @@ interface LookupAdapter extends ServiceAdapter {
   >
 }
 
-interface TapAdapter<O> extends ServiceAdapter {
-  identity(target: Resolved, opts: O): string          // taps with equal identity are shared
-  open(ctx: TapHostContext, target: Resolved, opts: O): Promise<TapHandle>
-  sweep?(ctx: AdapterContext, filter: SweepFilter): Promise<SweepResult>
+interface TapAdapter extends ServiceAdapter {
+  identity(target: Resolved, opts: TapOptions): string   // taps with equal identity are shared
+  open(ctx: TapHostContext, target: Resolved, opts: TapOptions,
+       sink: (o: TapObservation) => void): Promise<TapHandle>   // pushes each decoded observation
+  sweep?(ctx: TapHostContext, filter: SweepFilter): Promise<SweepAction[]>
+}
+interface TapHostContext extends AdapterContext {
+  owner: string; hostTag: string; warmupMs: number; pollIntervalMs: number; heartbeatMs: number
+  leadMs: number
+  since(): number                            // lead before the earliest active run (Kinesis start)
+  claim(base: string): Promise<SlotLease>    // lock-file slot (§9.3)
 }
 interface TapHandle {
-  liveSince: number
-  readyAt: number
-  observations: AsyncIterable<Observation>   // decoded; the tap host does matching
-  stats(): TapStats
+  createdAt: number                          // for "tap live 3h12m"
+  coversFrom(): number                       // the earliest time it is sure to see a message (§7.5)
+  include?(hint: 'all' | { partitionKey: string }): Promise<void>   // Kinesis: shards to read
+  pause(): void; resume(): void              // while no run is active (§9.1)
+  stats(): TapStats                          // received, throttles, errors, last error
   release(): Promise<void>                   // stop reading; leased resources stay
 }
+// TapObservation: an Observation without checkpoint and duplicates, plus a `key` for duplicates.
+// It is JSON-safe (Kinesis data as base64), so it crosses the broker socket unchanged.
 ```
+
+- **Tap checkpoints** carry their tap adapter, as lookups carry theirs.
 
 - **Refs:** the factories in `dye-test/aws` (`kinesis.stream(...)` and so on) return refs, which carry their adapter. So `dye-test` itself never loads the service clients; importing `dye-test/aws` does.
 - **Clients:** adapters get every SDK client from one factory, one client per session and service. It adds middleware to each: the allowlist (§1.4), `ExpectedBucketOwner` on every S3 call, and a debug log line per command.

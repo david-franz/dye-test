@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { dynamodb, kinesis, s3, sns, sqs } from '../../../src/aws/index'
+import type { Observation } from '../../../src/core/adapters'
 import { createDye } from '../../../src/core/dye'
 import { defineFlow } from '../../../src/core/flow'
 import type { Run } from '../../../src/core/run/run'
@@ -39,6 +40,22 @@ async function typeChecks(adhoc: Run): Promise<void> {
     await run.reach('stord')
     // @ts-expect-error a source isn't a checkpoint
     await run.reach('uploads')
+
+    const one: Observation = await run.reach('reserved')
+    const many: Observation[] = await run.reach('reserved', { count: 2 })
+    // @ts-expect-error with count, reach returns an array
+    const notOne: Observation = await run.reach('reserved', { count: 2 })
+    // @ts-expect-error without count, it returns one observation
+    const notMany: Observation[] = await run.reach('reserved')
+    void [one, many, notOne, notMany]
+    await run.tap('reserved')
+    await run.never('reserved', { within: '5s' })
+    // @ts-expect-error never needs within
+    await run.never('reserved', {})
+    // @ts-expect-error never takes no count
+    await run.never('reserved', { within: '5s', count: 2 })
+    // @ts-expect-error a misspelt tap
+    await run.tap('reservd')
   })
 
   await adhoc.put(kinesis.stream('orders-in'), {})

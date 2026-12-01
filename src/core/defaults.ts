@@ -11,4 +11,18 @@ export const DEFAULTS = {
   cleanupTotalTimeoutMs: 120_000,
   /** How much of a request or response body is kept for diagnostics. */
   recordedBodyLimit: 64 * 1024,
+  /** Taps (spec §9, §17). */
+  taps: {
+    /** A new SNS subscription on real AWS; to be measured (spec §20). */
+    warmupMs: 10_000,
+    /** Emulators deliver to a new subscription at once. */
+    emulatorWarmupMs: 1_000,
+    kinesisPollIntervalMs: 2_000,
+    heartbeatMs: 5 * 60_000,
+    maxIdleMs: 2 * 3_600_000,
+    /** Windows start this long before the run (spec §7.5). */
+    leadMs: 5_000,
+    ringMaxCount: 5_000,
+    ringMaxAgeMs: 2 * 60_000,
+  },
 } as const

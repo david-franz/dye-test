@@ -21,6 +21,7 @@ export type TraceKind =
   | 'fixture'
   | 'call'
   | 'ready'
+  | 'tap'
 
 export type TraceStatus = 'running' | 'ok' | 'failed' | 'timeout'
 

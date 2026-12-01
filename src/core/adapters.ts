@@ -7,6 +7,7 @@ import type { Json } from './cleanup/fixture'
 import type { Logger } from './log'
 import type { Matcher } from './match/matcher'
 import type { EnvInfo, Vars } from './ports'
+import type { TapAdapter } from './taps/types'
 import type { Clock } from './time/clock'
 import type { Duration } from './time/duration'
 import type { Timestamp } from './trace/trace'
@@ -139,6 +140,13 @@ export interface ReachOptions {
   within?: Duration
   /** Lookups: a fixed poll interval (spec §7.7). */
   interval?: Duration
+  /** Kinesis taps: read only the shard this key maps to (spec §9.4). */
+  partitionKey?: string
+}
+
+/** Options for `run.never` (spec §7.6): the same as `reach`, without `count`, and `within` required. */
+export interface NeverOptions extends Omit<ReachOptions, 'count' | 'within'> {
+  within: Duration
 }
 
 /** What `run.put` returns. */
@@ -247,11 +255,17 @@ export interface LookupCheckpoint {
   options: CheckpointOptions & { timestampFrom?: string }
 }
 
-/** A checkpoint observed by a tap (spec §9). Taps arrive in M3. */
+/** A checkpoint observed by a tap (spec §9). */
 export interface TapCheckpoint {
   kind: 'tap'
+  adapter: TapAdapter
   correlate: string
-  options: CheckpointOptions & { partitionKey?: string; filter?: 'none' | 'dye-prefix' }
+  options: CheckpointOptions & {
+    /** Kinesis: the shard hint, a key or a function of the dyes. */
+    partitionKey?: KeyValue<string>
+    /** SNS: filter the subscription to test messages (spec §9.3). */
+    filter?: 'none' | 'dye-prefix'
+  }
 }
 
 const REF = Symbol.for('dye-test.ref')

@@ -208,7 +208,7 @@ describe('run.reach on a lookup', () => {
     expect(error.message).toContain('last state: no item with key {"orderId":"x"}')
   })
 
-  it('refuses tap-only options, and tap checkpoints until M3', async () => {
+  it('refuses tap-only options', async () => {
     const clock = new FakeClock()
     const { adapter } = fakeLookup([found({})], clock)
     await expect(
@@ -221,14 +221,19 @@ describe('run.reach on a lookup', () => {
         ),
       ),
     ).rejects.toThrow('correlate and equals are for taps')
-    const tap = defineRef({
-      service: 'sns',
-      name: 'events',
-      adapter,
-      checkpoint: { kind: 'tap' as const, correlate: '$.body.id', options: {} },
-    })
-    await expect(clock.drive(executeRun(init(clock), (run) => run.reach(tap)))).rejects.toThrow(
-      'run.reach on sns checkpoints needs taps, which arrive in M3.',
+    await expect(
+      clock.drive(
+        executeRun(init(clock), (run) => run.reach(checkpoint(adapter), { partitionKey: 'k' })),
+      ),
+    ).rejects.toThrow('partitionKey is for Kinesis taps')
+  })
+
+  it('returns an array when count is given', async () => {
+    const clock = new FakeClock()
+    const { adapter } = fakeLookup([found({ a: 1 })], clock)
+    const result = await clock.drive(
+      executeRun(init(clock), (run) => run.reach(checkpoint(adapter), { count: 1 })),
     )
+    expect(result.value).toHaveLength(1)
   })
 })

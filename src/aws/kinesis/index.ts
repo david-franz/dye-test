@@ -9,6 +9,7 @@ import {
   type CheckpointOptions,
   type CheckpointRef,
   defineRef,
+  type KeyValue,
   type RefName,
   type Resolved,
   requestMidpoint,
@@ -21,6 +22,7 @@ import type { Timestamp } from '../../core/trace/trace'
 import { clientFor } from '../clients'
 import { checkPutOptions, encodePayload, sendOptions } from '../encode'
 import { arnFor, checkedArn, checkRefName, explainAwsError } from '../resources'
+import { kinesisTapAdapter } from './tap'
 
 export const kinesisAdapter: SourceAdapter = {
   service: 'kinesis',
@@ -150,8 +152,8 @@ async function readBack(
 export interface KinesisCheckpointOptions extends CheckpointOptions {
   /** Path to the dye in each record, e.g. `$.body.orderId`. */
   correlate: string
-  /** Read only the shard this key maps to. */
-  partitionKey?: string
+  /** Read only the shard this key maps to: a key, or a function of the dyes. */
+  partitionKey?: KeyValue<string>
 }
 
 /** A Kinesis stream: a source, and with `correlate` also a checkpoint (spec §7.3, §7.4). */
@@ -172,6 +174,7 @@ function stream(name: RefName, options?: KinesisCheckpointOptions): SourceRef {
     source: kinesisAdapter,
     checkpoint: {
       kind: 'tap' as const,
+      adapter: kinesisTapAdapter,
       correlate,
       options: { ...rest, ...(partitionKey !== undefined ? { partitionKey } : {}) },
     },

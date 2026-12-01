@@ -5,7 +5,9 @@ import type { EnvironmentConnector } from './ports'
 import { ensureReady, formatReadyResult } from './ready'
 import type { DyeSpec } from './run/ids'
 import { executeRun, type Run, type RunResult } from './run/run'
-import { buildApis, SessionCache } from './session'
+import { buildApis, type Session, SessionCache } from './session'
+import { createTapHost } from './taps/session'
+import type { TapService } from './taps/types'
 import type { Duration } from './time/duration'
 
 export interface RunOptions {
@@ -35,6 +37,17 @@ export function createDye(
   connector: EnvironmentConnector,
   sessions = new SessionCache(connector),
 ): Dye {
+  // One tap host per session (environment), shared by every run in the process (spec §9.1).
+  const hosts = new WeakMap<Session, TapService>()
+  const tapsFor = (session: Session): TapService => {
+    let host = hosts.get(session)
+    if (!host) {
+      host = createTapHost(session)
+      hosts.set(session, host)
+    }
+    return host
+  }
+
   async function run<T>(
     flowOrFn: Flow | ((run: Run) => Promise<T> | T),
     fnOrOptions?: ((run: Run) => Promise<T> | T) | RunOptions,
@@ -58,6 +71,7 @@ export function createDye(
         apis: buildApis(config, session),
         awsConfig: session.connection.awsConfig,
         adapterSession: session.adapters,
+        taps: tapsFor(session),
         ...(flow ? { flow } : {}),
         ledgerDir: join(dyeDir(session.loaded.root), 'ledger'),
         log: session.log,

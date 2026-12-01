@@ -14,6 +14,7 @@ import { DyeConfigError } from '../../core/errors'
 import { clientFor } from '../clients'
 import { checkPutOptions, encodeText, messageAttributes, sendOptions } from '../encode'
 import { arnFor, checkedArn, checkRefName, explainAwsError } from '../resources'
+import { snsTapAdapter } from './tap'
 
 export const snsAdapter: SourceAdapter = {
   service: 'sns',
@@ -105,6 +106,7 @@ function topic(name: RefName, options?: SnsCheckpointOptions): SourceRef {
     source: snsAdapter,
     checkpoint: {
       kind: 'tap' as const,
+      adapter: snsTapAdapter,
       correlate,
       options: { ...rest, ...(filter !== undefined ? { filter } : {}) },
     },

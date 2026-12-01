@@ -65,7 +65,10 @@ export function formatRun(summary: RunSummary, options: { color?: boolean } = {}
   summary.entries.forEach((entry, index) => {
     const label = labels[index] ?? entry.label
     const head = `  ${entry.id.padEnd(idWidth)}  ${label.padEnd(labelWidth)}  `
-    if (entry.status === 'ok' && entry.at) {
+    const note = okNote(entry)
+    if (note !== undefined) {
+      lines.push(`${head}${c.dim(note)}`.trimEnd())
+    } else if (entry.status === 'ok' && entry.at) {
       const relative = entry.at.ms - reference.ms
       const approx = entry.at.clock !== reference.clock ? '~' : ''
       // formatDuration already gives negative offsets their sign: -638ms, not +-638ms.
@@ -102,6 +105,20 @@ export function formatRun(summary: RunSummary, options: { color?: boolean } = {}
   return lines.join('\n')
 }
 
+/** Passed entries that have no time to show: `never` and waiting for taps. */
+function okNote(entry: TraceEntry): string | undefined {
+  if (entry.status !== 'ok') return undefined
+  const ms = entry.detail.withinMs
+  if (entry.kind === 'never') {
+    return typeof ms === 'number' ? `not seen within ${formatDuration(ms)}` : 'not seen'
+  }
+  if (entry.kind === 'tap') {
+    const waited = entry.detail.waitedMs
+    return typeof waited === 'number' ? `live after ${formatDuration(waited)}` : 'live'
+  }
+  return undefined
+}
+
 function labelOf(entry: TraceEntry): string {
   // A label that just repeats the id says nothing; show what kind of entry it is instead.
   const label = entry.label === entry.id ? entry.kind : entry.label
@@ -125,13 +142,15 @@ function deltaText(entry: TraceEntry, entries: readonly TraceEntry[]): string | 
 
 /** `stuck between X and Y`: the last entry reached before the first one that failed. */
 function stuckLine(entries: readonly TraceEntry[]): string | undefined {
-  const failedIndex = entries.findIndex((e) => e.status === 'failed' || e.status === 'timeout')
+  // Waiting for taps is setup, not a point the dye passed.
+  const points = entries.filter((e) => e.kind !== 'tap')
+  const failedIndex = points.findIndex((e) => e.status === 'failed' || e.status === 'timeout')
   if (failedIndex === -1) {
-    const last = entries.at(-1)
+    const last = points.at(-1)
     return last ? `failed after ${last.id}` : undefined
   }
-  const failed = entries[failedIndex]
-  const reached = entries.slice(0, failedIndex).filter((e) => e.status === 'ok')
+  const failed = points[failedIndex]
+  const reached = points.slice(0, failedIndex).filter((e) => e.status === 'ok')
   const before = reached.at(-1)
   return before ? `stuck between ${before.id} and ${failed?.id}` : `stuck at ${failed?.id}`
 }
