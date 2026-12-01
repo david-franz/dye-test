@@ -1,7 +1,8 @@
-import { createHttpClient, type HttpClient } from '../../http/client'
+import { createHttpClient, type HttpClient, type HttpClientInit } from '../../http/client'
 import { CleanupRegistry } from '../cleanup/registry'
 import { DEFAULTS } from '../defaults'
 import { appendToMessage, DyeConfigError, DyeTimeoutError, errorSummary } from '../errors'
+import type { EnvInfo, Vars } from '../ports'
 import { type Clock, systemClock } from '../time/clock'
 import { type Duration, formatDuration, parseDuration } from '../time/duration'
 import { type CleanupOutcome, colorEnabled, formatRun, type RunSummary } from '../trace/format'
@@ -34,12 +35,21 @@ export interface Run {
     options?: EventuallyOptions,
   ): Promise<T>
   onCleanup(fn: () => unknown, label?: string): void
+  readonly environment: EnvInfo
+  readonly vars: Vars
+  /** Clients for the APIs in config (`apis`). */
+  readonly api: Readonly<Record<string, HttpClient>>
   /** HTTP with absolute URLs. */
   readonly http: HttpClient
+  /** Config for any AWS SDK v3 client: `new XClient(run.aws.config)`. */
+  readonly aws: { readonly config: Readonly<Record<string, unknown>> }
   readonly trace: Trace
   /** Aborted when the run times out. */
   readonly signal: AbortSignal
 }
+
+/** An API client's settings, before the run adds its marker, signal and recorder. */
+export type ApiClientSpec = Omit<HttpClientInit, 'marker' | 'signal' | 'recorder'>
 
 export interface RunReport extends RunSummary {
   runId: string
@@ -57,8 +67,12 @@ export interface RunResult<T> {
 export interface RunInit {
   name: string
   owner?: string
-  environment?: string
-  localstack?: boolean
+  environment?: EnvInfo
+  vars?: Vars
+  apis?: Record<string, ApiClientSpec>
+  awsConfig?: Record<string, unknown>
+  /** Add the dye-test-run marker to requests (spec §7.3). Default true. */
+  marker?: boolean
   timeout?: Duration
   /** Named dyes; the first is the primary. Default: one dye in the default format. */
   dyes?: Record<string, DyeSpec>
@@ -77,6 +91,10 @@ class RunContext implements Run {
   readonly name: string
   readonly trace: Trace
   readonly http: HttpClient
+  readonly api: Readonly<Record<string, HttpClient>>
+  readonly aws: { readonly config: Readonly<Record<string, unknown>> }
+  readonly environment: EnvInfo
+  readonly vars: Vars
   readonly cleanup = new CleanupRegistry()
   readonly recorder = new ExchangeRecorder()
   readonly #abort = new AbortController()
@@ -96,7 +114,26 @@ class RunContext implements Run {
     this.#withinMs =
       init.within !== undefined ? parseDuration(init.within, 'within') : DEFAULTS.withinMs
     this.trace = new Trace(clock)
-    this.http = createHttpClient({ marker: id, signal: this.signal, recorder: this.recorder })
+    this.environment = init.environment ?? {
+      name: 'none',
+      region: '',
+      accountId: '',
+      localstack: false,
+    }
+    this.vars = init.vars ?? {}
+    this.aws = { config: init.awsConfig ?? {} }
+    const bound = {
+      marker: init.marker === false ? (false as const) : id,
+      signal: this.signal,
+      recorder: this.recorder,
+    }
+    this.http = createHttpClient(bound)
+    this.api = Object.fromEntries(
+      Object.entries(init.apis ?? {}).map(([name, spec]) => [
+        name,
+        createHttpClient({ ...spec, ...bound }),
+      ]),
+    )
 
     const declared = Object.entries(init.dyes ?? {})
     if (declared.length === 0) {
@@ -259,8 +296,8 @@ export async function executeRun<T>(
     runId: run.id,
     name: run.name,
     short: run.short,
-    ...(init.environment !== undefined ? { environment: init.environment } : {}),
-    ...(init.localstack ? { localstack: true } : {}),
+    ...(init.environment ? { environment: init.environment.name } : {}),
+    ...(init.environment?.localstack ? { localstack: true } : {}),
     status: failure ? 'failed' : 'passed',
     startedAt,
     durationMs: clock.now() - startedAt,

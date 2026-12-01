@@ -358,7 +358,7 @@ For each environment, the first rule that applies wins:
 
 The banner (§5.3) shows which rule was used, and which profile.
 
-**Real-AWS environments ignore configured endpoint URLs.** If `AWS_ENDPOINT_URL` or a service-specific `AWS_ENDPOINT_URL_*` variable is set (for example, left over in a shell from LocalStack work), dye-test doesn't apply it and prints a warning. **(verify)** the cleanest way to stop SDK v3 applying them per client.
+**Real-AWS environments ignore configured endpoint URLs.** If `AWS_ENDPOINT_URL` or a service-specific `AWS_ENDPOINT_URL_*` variable is set (for example, left over in a shell from LocalStack work), dye-test doesn't apply it and prints a warning. It does this with the SDK's per-client `ignoreConfiguredEndpointUrls` option, so the process environment is left alone.
 
 ### 5.2 Sign-in
 
@@ -1456,7 +1456,7 @@ Each milestone ends with its exit check passing in CI.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.
 7. **Windows:** WSL is the supported path for 0.1.0. Is native Windows needed?
-8. **Real-AWS endpoint override:** what is the cleanest way to stop SDK v3 applying `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_*` for real-AWS environments (§5.1)?
+8. ~~**Real-AWS endpoint override:** what is the cleanest way to stop SDK v3 applying `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_*` for real-AWS environments (§5.1)?~~ **Resolved in M1:** the client option `ignoreConfiguredEndpointUrls: true`. An integration test confirms a real-AWS environment never reaches LocalStack, even when `AWS_ENDPOINT_URL` points at it.
 9. **CI runners in a VPC:** confirm which managed options (for example AWS CodeBuild-hosted runners) currently support GitHub Actions and GitLab, for the CI docs.
 
 ---
