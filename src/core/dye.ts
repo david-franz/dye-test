@@ -1,3 +1,5 @@
+import { join } from 'node:path'
+import { dyeDir } from './config/local'
 import { type Flow, isFlow } from './flow'
 import type { EnvironmentConnector } from './ports'
 import type { DyeSpec } from './run/ids'
@@ -49,6 +51,12 @@ export function createDye(
         vars: session.environment.vars,
         apis: buildApis(config, session),
         awsConfig: session.connection.awsConfig,
+        ledgerDir: join(dyeDir(session.loaded.root), 'ledger'),
+        log: session.log,
+        ...(config.cleanupFailures ? { cleanupFailures: config.cleanupFailures } : {}),
+        ...(config.defaults?.cleanupTimeout !== undefined
+          ? { cleanupTimeout: config.defaults.cleanupTimeout }
+          : {}),
         ...(config.marker !== undefined ? { marker: config.marker } : {}),
         ...(options.timeout !== undefined
           ? { timeout: options.timeout }

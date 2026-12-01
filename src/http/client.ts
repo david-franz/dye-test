@@ -76,8 +76,11 @@ export interface HttpClientInit {
   /** The run id for the marker header, or false to leave it off. */
   marker?: string | false
   timeoutMs?: number
-  /** Aborts every request (the run's signal). */
-  signal?: AbortSignal
+  /**
+   * Aborts requests (the run's signal). A function is read per request: runs use this so requests
+   * made during cleanup aren't aborted by a run that already timed out.
+   */
+  signal?: AbortSignal | (() => AbortSignal | undefined)
   recorder?: ExchangeRecorder
   fetch?: typeof fetch
 }
@@ -113,9 +116,8 @@ async function send<T>(init: HttpClientInit, req: HttpRequest): Promise<HttpResp
     )
 
   const timeout = AbortSignal.timeout(timeoutMs)
-  const signals = [timeout, init.signal, req.signal].filter(
-    (s): s is AbortSignal => s !== undefined,
-  )
+  const runSignal = typeof init.signal === 'function' ? init.signal() : init.signal
+  const signals = [timeout, runSignal, req.signal].filter((s): s is AbortSignal => s !== undefined)
   const started = Date.now()
   const doFetch = init.fetch ?? fetch
   const recorded = {
@@ -131,7 +133,7 @@ async function send<T>(init: HttpClientInit, req: HttpRequest): Promise<HttpResp
   } catch (error) {
     const reason = timeout.aborted
       ? `timed out after ${formatDuration(timeoutMs)}`
-      : init.signal?.aborted || req.signal?.aborted
+      : runSignal?.aborted || req.signal?.aborted
         ? 'aborted'
         : describeFetchError(error)
     init.recorder?.record({ ...recorded, durationMs: Date.now() - started, error: reason })

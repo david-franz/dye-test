@@ -8,6 +8,14 @@ import { createDye } from './core/dye'
 export const dye = createDye(awsConnector)
 
 export type {
+  Fixture,
+  FixtureContext,
+  FixtureCreateContext,
+  FixtureDefinition,
+  Json,
+} from './core/cleanup/fixture'
+export { defineFixture } from './core/cleanup/fixture'
+export type {
   ApiConfig,
   DyeConfig,
   EnvContext,

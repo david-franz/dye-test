@@ -11,6 +11,9 @@ const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
 /**
  * A clock that only moves when told to. `drive(promise)` runs code that waits on the clock,
  * jumping time forward whenever everything is asleep, so tests never wait for real time.
+ *
+ * Only drive code whose waiting is on this clock. Real I/O (files, sockets) in flight looks like
+ * "everything is asleep", so time jumps ahead while it's pending.
  */
 export class FakeClock implements Clock {
   #now: number

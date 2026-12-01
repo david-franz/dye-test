@@ -19,6 +19,8 @@ export interface RunSummary {
   durationMs: number
   entries: readonly TraceEntry[]
   cleanup: readonly CleanupOutcome[]
+  /** Set when cleanup didn't finish, so `dye sweep` can retry it. */
+  ledgerFile?: string
 }
 
 /** Whether to colour output: a terminal, not CI, and NO_COLOR unset. */
@@ -89,6 +91,11 @@ export function formatRun(summary: RunSummary, options: { color?: boolean } = {}
       const what = outcome.status === 'timeout' ? 'timed out' : outcome.status
       lines.push(`  ${label} ${c.red(`${what}${outcome.error ? `: ${outcome.error}` : ''}`)}`)
     }
+  }
+  if (summary.ledgerFile) {
+    lines.push(
+      `  ${'ledger'.padEnd(idWidth)}  ${c.yellow(`kept for "dye sweep": ${summary.ledgerFile}`)}`,
+    )
   }
   return lines.join('\n')
 }
