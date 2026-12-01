@@ -1015,14 +1015,16 @@ The CLI always uses one in-process tap host for all of its scenarios.
 A Kinesis tap needs no AWS resources: it is a set of shard readers inside the tap host.
 
 - **Shards:**
-  - With a `partitionKey` hint, only the shard whose hash key range contains `MD5(partitionKey)`, read as an unsigned 128-bit integer.
-  - Without one, every shard open at or after the earliest run start (`ListShards` with a `FROM_TIMESTAMP` filter).
+  - With a `partitionKey` hint, only the shards whose hash key range contains `MD5(partitionKey)`, read as an unsigned 128-bit integer: one, or a parent and its child after resharding.
+  - Without one, every shard open at or after the window start (`ListShards` with a `FROM_TIMESTAMP` filter).
+  - Readers are added as runs ask for shards, and each shard has at most one reader per tap host.
 - **Iterators:** `AT_TIMESTAMP`, set to 5 s before the earliest active run's start.
   - Follow `NextShardIterator`, and move to child shards after resharding.
   - When an iterator expires, renew it from the last sequence number read.
 - **Read budget:** one reader per shard per tap host, making one `GetRecords` call per shard every `taps.kinesisPollInterval` (default 2 s).
   - Kinesis allows 5 reads per second per shard, shared by every standard consumer, including the application's own. A Lambda event source mapping polls about once per second per shard **(verify)**.
-  - On `ProvisionedThroughputExceededException`, back off exponentially and count it. The trace reports throttles, because they may also be slowing the system under test.
+  - On `ProvisionedThroughputExceededException`, back off exponentially (the poll interval × 2ⁿ, up to 30 s) and count it. The trace reports throttles, because they may also be slowing the system under test.
+  - Readback after a put (§7.3) is one read on the put's own shard, outside this continuous budget. It stays on by default, and falls back to local time when throttled.
 - **Readiness:** a Kinesis tap is ready immediately, because it reads from the past.
 - *Later:* optional enhanced fan-out consumers, which have their own throughput but cost money and take time to register.
 
@@ -1518,7 +1520,8 @@ Each milestone ends with its exit check passing in CI.
    - `GetSubscriptionAttributes` still describes a subscription after its topic is deleted (AWS answers NotFound), so taps check a reused subscription with `ListSubscriptionsByTopic`.
    - An aborted long poll can still take the next message, which then stays invisible for the visibility timeout. Taps ask for 5 s per receive.
    - `ListShards` with a `FROM_TIMESTAMP` filter and `AT_TIMESTAMP` iterators work.
-4. **Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.
+   - `UpdateShardCount` reshards as AWS does: the parent closes, and its children name it as `ParentShardId`.
+4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M5.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.
 7. **Windows:** WSL is the supported path for 0.1.0. Is native Windows needed?

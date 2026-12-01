@@ -120,9 +120,9 @@ export function localstackResources(label: string) {
       )
     },
 
-    async stream(name: string): Promise<{ name: string; arn: string }> {
+    async stream(name: string, shards = 1): Promise<{ name: string; arn: string }> {
       const full = `${prefix}-${name}`
-      await plain.kinesis.send(new CreateStreamCommand({ StreamName: full, ShardCount: 1 }))
+      await plain.kinesis.send(new CreateStreamCommand({ StreamName: full, ShardCount: shards }))
       undo.push(() =>
         plain.kinesis.send(
           new DeleteStreamCommand({ StreamName: full, EnforceConsumerDeletion: true }),
