@@ -1,14 +1,18 @@
 import { gunzipSync } from 'node:zlib'
 import {
   ConfirmSubscriptionCommand,
+  GetSubscriptionAttributesCommand,
   ListSubscriptionsByTopicCommand,
   SNSClient,
   SubscribeCommand,
+  UnsubscribeCommand,
 } from '@aws-sdk/client-sns'
 import {
   CreateQueueCommand,
   DeleteMessageBatchCommand,
+  DeleteQueueCommand,
   GetQueueUrlCommand,
+  ListQueuesCommand,
   ListQueueTagsCommand,
   type Message,
   ReceiveMessageCommand,
@@ -20,6 +24,8 @@ import { parsePath } from '../../core/match/path'
 import { hash8 } from '../../core/taps/paths'
 import type {
   SlotLease,
+  SweepAction,
+  SweepFilter,
   TapAdapter,
   TapHandle,
   TapHostContext,
@@ -584,12 +590,168 @@ function parseEnvelope(message: Message): Envelope | undefined {
   }
 }
 
+type ClientCtx = Pick<TapHostContext, 'awsConfig' | 'account' | 'log'>
+
+async function listTapQueues(ctx: ClientCtx, prefix: string): Promise<string[]> {
+  const urls: string[] = []
+  let token: string | undefined
+  do {
+    const out = await sqsClient(ctx).send(
+      new ListQueuesCommand({ QueueNamePrefix: prefix, MaxResults: 1000, NextToken: token }),
+    )
+    urls.push(...(out.QueueUrls ?? []))
+    token = out.NextToken
+  } while (token)
+  return urls
+}
+
+/** The subscription feeding a queue, checked against the topic or the subscription itself. */
+async function subscriptionOf(
+  ctx: ClientCtx,
+  queueArn: string,
+  tags: Record<string, string>,
+): Promise<string | undefined> {
+  const topic = tags[TAGS.topic]
+  if (topic) return findSubscription(ctx, topic, queueArn).catch(() => undefined)
+  const tagged = tags[TAGS.subscription]
+  if (!tagged) return undefined
+  try {
+    const { Attributes = {} } = await snsClient(ctx).send(
+      new GetSubscriptionAttributesCommand({ SubscriptionArn: tagged }),
+    )
+    if (Attributes.Endpoint !== queueArn) return undefined
+    ownSubscriptions.add(tagged)
+    return tagged
+  } catch {
+    return undefined
+  }
+}
+
+const formatIdle = (ms: number) => {
+  const minutes = Math.floor(ms / 60_000)
+  return minutes >= 120 ? `${Math.floor(minutes / 60)}h` : `${minutes}m`
+}
+
+/**
+ * Sweep for SNS taps (spec §11.3): tap queues idle past the threshold are unsubscribed and deleted,
+ * and subscriptions whose dye-test queue is gone are removed. Only the owner's, unless told.
+ */
+async function sweepTaps(ctx: TapHostContext, filter: SweepFilter): Promise<SweepAction[]> {
+  const actions: SweepAction[] = []
+  const prefix = filter.allOwners ? 'dyetest-' : `dyetest-${filter.owner}-`
+  const topics = new Set<string>()
+  const now = ctx.clock.now()
+  for (const url of await listTapQueues(ctx, prefix)) {
+    const name = url.split('/').at(-1) ?? ''
+    let tags: Record<string, string>
+    try {
+      tags = (await sqsClient(ctx).send(new ListQueueTagsCommand({ QueueUrl: url }))).Tags ?? {}
+    } catch (error) {
+      if (isMissingQueue(error)) continue
+      throw error
+    }
+    if (tags[TAGS.managed] !== 'true') continue
+    if (tags[TAGS.topic]) topics.add(tags[TAGS.topic] as string)
+    if (!filter.allOwners && tags[TAGS.owner] !== filter.owner) continue
+    const last = Date.parse(tags[TAGS.heartbeat] ?? tags[TAGS.created] ?? '')
+    const idle = Number.isNaN(last) ? Number.POSITIVE_INFINITY : now - last
+    if (idle < filter.olderThanMs) continue
+    if (filter.held(name.replace(/\.fifo$/, ''))) continue
+    const reason = `idle ${Number.isFinite(idle) ? formatIdle(idle) : 'unknown'}${tags[TAGS.topic] ? `, topic ${tags[TAGS.topic]?.split(':').at(-1)}` : ''}`
+    if (filter.dryRun) {
+      actions.push({ kind: 'tap', name, reason, status: 'would remove' })
+      continue
+    }
+    try {
+      const arn = `arn:${ctx.partition}:sqs:${ctx.environment.region}:${ctx.account}:${name}`
+      const subscription = await subscriptionOf(ctx, arn, tags)
+      if (subscription) {
+        await snsClient(ctx).send(new UnsubscribeCommand({ SubscriptionArn: subscription }))
+      }
+      await sqsClient(ctx).send(new DeleteQueueCommand({ QueueUrl: url }))
+      actions.push({ kind: 'tap', name, reason, status: 'removed' })
+    } catch (error) {
+      actions.push({ kind: 'tap', name, reason, status: 'failed', error: errorSummary(error) })
+    }
+  }
+
+  for (const target of filter.targets) {
+    if (target.service === 'sns') topics.add(target.arn ?? target.target)
+  }
+  for (const topic of topics) {
+    actions.push(...(await sweepOrphans(ctx, filter, topic)))
+  }
+  return actions
+}
+
+/** Subscriptions on a topic whose endpoint is a dye-test queue that no longer exists. */
+async function sweepOrphans(
+  ctx: TapHostContext,
+  filter: SweepFilter,
+  topicArn: string,
+): Promise<SweepAction[]> {
+  const actions: SweepAction[] = []
+  const owned = filter.allOwners ? 'dyetest-' : `dyetest-${filter.owner}-`
+  let token: string | undefined
+  try {
+    do {
+      const out = await snsClient(ctx).send(
+        new ListSubscriptionsByTopicCommand({ TopicArn: topicArn, NextToken: token }),
+      )
+      for (const sub of out.Subscriptions ?? []) {
+        const parts = (sub.Endpoint ?? '').split(':')
+        const queue = parts.slice(5).join(':')
+        const arn = sub.SubscriptionArn ?? ''
+        if (sub.Protocol !== 'sqs' || !queue.startsWith(owned) || !arn.startsWith('arn:')) continue
+        const exists = await sqsClient(ctx)
+          .send(new GetQueueUrlCommand({ QueueName: queue, QueueOwnerAWSAccountId: parts[4] }))
+          .then(
+            () => true,
+            (error: unknown) => !isMissingQueue(error),
+          )
+        if (exists) continue
+        ownSubscriptions.add(arn)
+        const reason = `queue ${queue} is gone, topic ${topicArn.split(':').at(-1)}`
+        if (filter.dryRun) {
+          actions.push({ kind: 'subscription', name: arn, reason, status: 'would remove' })
+          continue
+        }
+        try {
+          await snsClient(ctx).send(new UnsubscribeCommand({ SubscriptionArn: arn }))
+          actions.push({ kind: 'subscription', name: arn, reason, status: 'removed' })
+        } catch (error) {
+          actions.push({
+            kind: 'subscription',
+            name: arn,
+            reason,
+            status: 'failed',
+            error: errorSummary(error),
+          })
+        }
+      }
+      token = out.NextToken
+    } while (token)
+  } catch (error) {
+    if (!/NotFound/.test((error as { name?: string })?.name ?? '')) {
+      actions.push({
+        kind: 'subscription',
+        name: topicArn,
+        reason: 'listing subscriptions',
+        status: 'failed',
+        error: errorSummary(error),
+      })
+    }
+  }
+  return actions
+}
+
 /** An SNS topic observed through a dye-test queue subscribed to it (spec §9.3). */
 export const snsTapAdapter: TapAdapter = {
   service: 'sns',
   scheme: 'sns',
   resolve: (ctx, name) => snsAdapter.resolve(ctx, name),
   identity: identityOf,
+  sweep: sweepTaps,
 
   async open(ctx, target, options, sink) {
     const topicArn = target.arn ?? target.target

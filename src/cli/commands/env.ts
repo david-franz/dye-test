@@ -1,7 +1,7 @@
 import { loadConfig } from '../../core/config/load'
 import { writeLocalState } from '../../core/config/local'
 import { DyeConfigError } from '../../core/errors'
-import { formatBanner, type SessionCache } from '../../core/session'
+import { formatBanner, type SessionCache, type SessionRequest } from '../../core/session'
 import type { CliIo } from '../io'
 
 export interface GlobalOptions {
@@ -10,13 +10,18 @@ export interface GlobalOptions {
   config?: string
 }
 
-/** `dye env`: connect, run the guard, and print the banner (spec §13). */
-export async function showEnvironment(sessions: SessionCache, io: CliIo, options: GlobalOptions) {
-  const session = await sessions.get({
-    ...(options.env ? { env: { name: options.env, source: '--env' } } : {}),
+/** The session the global flags ask for. */
+export function sessionRequest(options: GlobalOptions): SessionRequest {
+  return {
+    ...(options.env ? { env: { name: options.env, source: '--env' as const } } : {}),
     ...(options.profile ? { profile: options.profile } : {}),
     ...(options.config ? { configFile: options.config } : {}),
-  })
+  }
+}
+
+/** `dye env`: connect, run the guard, and print the banner (spec §13). */
+export async function showEnvironment(sessions: SessionCache, io: CliIo, options: GlobalOptions) {
+  const session = await sessions.get(sessionRequest(options))
   io.out(formatBanner(session))
 }
 

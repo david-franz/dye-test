@@ -9,6 +9,8 @@ export const DEFAULTS = {
   httpTimeoutMs: 10_000,
   cleanupEntryTimeoutMs: 30_000,
   cleanupTotalTimeoutMs: 120_000,
+  /** Sweep replays ledgers older than this (spec §11.3). */
+  ledgerMaxAgeMs: 3_600_000,
   /** How much of a request or response body is kept for diagnostics. */
   recordedBodyLimit: 64 * 1024,
   /** Taps (spec §9, §17). */

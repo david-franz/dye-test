@@ -1113,18 +1113,20 @@ Each step adds a trace entry: `{ id, kind, label, status, startedAt, endedAt, at
 
 ### 11.3 Sweep
 
-Sweep runs as `dye sweep`, and automatically at startup.
+Sweep runs as `dye sweep`, and automatically at startup: in the test runners' global setup (§7.11) and in the CLI's tap commands (`tail`, and `run` from M4). A bare `dye.run` without the global setup doesn't sweep, so it stays fast.
 
 | What | Selected when | Action |
 | --- | --- | --- |
-| Tap queues | Name `dyetest-*`, tagged `managed=true`, owner is you (or `--all-owners`), heartbeat older than `taps.maxIdle` | Unsubscribe its subscription (from the tag, or by searching `ListSubscriptionsByTopic`), then delete the queue. |
-| Orphan subscriptions | On topics named in flows or tags, with an endpoint that is a `dyetest-*` queue that no longer exists | Unsubscribe. |
+| Tap queues | Name `dyetest-*`, tagged `managed=true`, owner is you (or `--all-owners`), heartbeat older than `taps.maxIdle` (or `--older-than`), and not held by a live process on this machine | Unsubscribe its subscription (found through the topic tag with `ListSubscriptionsByTopic`, or the subscription tag), then delete the queue. |
+| Orphan subscriptions | On topics named in flows or tags, with an endpoint that is your (or with `--all-owners`, any) `dyetest-*` queue that no longer exists | Unsubscribe. |
 | Ledger entries | Run older than `sweep.maxAge` (default 1 h, which must exceed the run timeout plus cleanup) and not completed | Replay, and remove on success. |
 | Lock files | Owning process is dead | Delete. |
 
 - **Dry runs:** `--dry-run` lists what would be removed without deleting anything.
 - **Other owners:** `--all-owners` requires `--older-than`.
-- **Automatic sweep:** `sweep.auto` defaults to `'taps'`, which removes only your own stale taps. `'all'` also replays your own local ledger.
+- **Automatic sweep:** `sweep.auto` defaults to `'taps'`, which removes only your own stale taps. `'all'` also replays your own local ledger. Problems in the automatic sweep are warnings; they never stop a run.
+- **Ledgers:** only those whose entries are all yours and for the current environment, unless `--all-owners`.
+- **Output:** one line per thing removed (or, with `--dry-run`, that would be), and exit code 1 if anything failed.
 
 ---
 
@@ -1205,7 +1207,7 @@ Output is plain (no colours or spinners) when stdout isn't a terminal or `CI` is
 
 ### 13.4 `sweep`
 
-Options: `--dry-run`, `--older-than <duration>`, `--all-owners`, `--taps-only`, `--ledger-only`. Behaviour is in §11.3.
+Options: `--dry-run`, `--older-than <duration>`, `--all-owners`, `--taps-only`, `--ledger-only`. Behaviour is in §11.3. `--all-owners` without `--older-than`, or both "only" flags, is a usage error (exit 2).
 
 ### 13.5 `tail`
 
@@ -1225,6 +1227,7 @@ dye tail kinesis://orders-in-dev --since 10m --partition-key <key>
 --partition-key <key>       Kinesis only: read just the shard for this key
 ```
 
+- **Output:** messages go to stdout, one per line in `json` format, so `dye tail … --format json | jq` works. The banner and status lines go to stderr.
 - **SNS warm-up:** a new SNS tap prints `tap warming up (10s)…` until it's live. Reused taps start immediately.
 - **Reads:** Kinesis reads stay within the read budget (§9.4).
 - **Exit:** Ctrl-C releases the tap. Its leased queue stays for reuse.
