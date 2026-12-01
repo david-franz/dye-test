@@ -53,13 +53,16 @@
       "import": "./dist/jest/teardown.mjs",
       "require": "./dist/jest/teardown.cjs"
     },
+    "./schema/scenario.json": "./schema/scenario.json",
     "./package.json": "./package.json"
   },
   "files": [
-    "dist"
+    "dist",
+    "schema"
   ],
   "scripts": {
     "build": "tsdown",
+    "schema": "node --import jiti/register scripts/schema.ts",
     "dev": "tsdown --watch",
     "typecheck": "tsc",
     "lint": "biome check .",
@@ -100,6 +103,7 @@
     "commander": "^15.1.0",
     "jiti": "^2.7.0",
     "picocolors": "^1.1.1",
+    "yaml": "^2.9.1",
     "zod": "^4.6.7"
   }
 }

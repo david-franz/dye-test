@@ -127,6 +127,7 @@ dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or
 | `dye-test/vitest` | `yamlSuite()` (§7.11). |
 | `dye-test/vitest/setup` | Vitest `globalSetup` module (§7.11). |
 | `dye-test/jest/setup`, `dye-test/jest/teardown` | Jest `globalSetup` and `globalTeardown` modules. |
+| `dye-test/schema/scenario.json` | The JSON Schema for YAML scenarios (§8.6). |
 | bins `dye` and `dye-test` | The CLI (§13). Both names run the same thing. |
 
 The CLI is called `dye` throughout this spec. One catch: the npm package named `dye` belongs to someone else. So `npx dye …` *before* dye-test is installed would fetch the wrong package. First-run instructions therefore use `npx dye-test init`. Once dye-test is installed locally, `npx dye` resolves to it.
@@ -765,14 +766,16 @@ cleanup: []                    # extra teardown steps, §11.1
 assert: []                     # §8.5
 ```
 
+Top-level keys starting with `x-` are ignored, so they can hold YAML anchors for steps that repeat.
+
 ### 8.2 Steps
 
 Each step has exactly one action key. It can also have `id` (default `step<N>`; used in `${steps.<id>}`, `assert` and the trace), `name` (display label) and `within`.
 
 | Action | Value | Fields | Result (for `${steps.<id>...}`) |
 | --- | --- | --- | --- |
-| `put` | target | `body`, `item` (DynamoDB), `file` (S3 body from a file), `partitionKey`, `explicitHashKey`, `attributes`, `subject`, `groupId`, `dedupId`, `contentType`, `metadata`, `cleanup` | `{ meta }` |
-| `reach` | target | `correlate`, `equals` (default `${dye}`), `match`, `count`, `key` (DynamoDB), `partitionKey` (Kinesis shard hint), `decode`, `filter` (SNS), `interval` (lookups) | the observation; with `count` > 1, `{ items: [...] }` |
+| `put` | target | `body`, `item` (DynamoDB), `file` (S3 body from a file), `partitionKey`, `explicitHashKey`, `readback` (Kinesis), `attributes`, `subject`, `groupId`, `dedupId`, `delay` (SQS), `contentType`, `metadata`, `cleanup` | `{ meta }` |
+| `reach` | target | `correlate`, `equals` (default `${dye}`), `match`, `count`, `key` (DynamoDB, S3), `partitionKey` (Kinesis shard hint), `decode`, `filter` (SNS), `interval` and `timestampFrom` (lookups) | the observation; with `count` > 1, `{ items: [...] }` |
 | `never` | target | `correlate`, `equals`, `match`, `key`, `within` (required), `interval` (lookups) | none |
 | `eventually` | `METHOD url-or-path`, or a nested `call`, `aws` or `run` step | the nested step's fields, `expect` (required except for `run`), `interval` | the passing attempt's result |
 | `call` | `METHOD url-or-path` | `api`, `query`, `headers`, `body`, `expect` (optional, single attempt) | `{ status, headers, body }` |
@@ -788,7 +791,9 @@ Each step has exactly one action key. It can also have `id` (default `step<N>`; 
 - `s3://<bucket>/<key>`
 - `dynamodb://<table>`
 
-Each accepts a name or an ARN (§4.4). A value without `://` is a flow source or checkpoint name, and needs `flow:`. Targets of `reach` and `never` may only reference `vars`, `env`, `environment`, `run` and `dyes`. That way every tap can be opened before the first fixture.
+Each accepts a name or an ARN (§4.4). A value without `://` is a flow source or checkpoint name, and needs `flow:`. Targets of `reach` and `never`, and the fields that decide which tap they use (`correlate`, `filter`, `decode`), may only reference `vars`, `env`, `environment`, `run`, `dye` and `dyes`. That way every tap can be opened before the first fixture.
+
+A field only some targets take is checked when the file loads, for example `subject` on a Kinesis put, or `key` on an SNS checkpoint. An SQS target can't be a checkpoint (R3).
 
 **The `aws` escape hatch.**
 
@@ -853,7 +858,7 @@ fixtures:
       api: crm
 ```
 
-Fixtures are created in order, can reference earlier ones, and are deleted in reverse order. An inline fixture's `delete` step is written to the ledger already interpolated, so sweep can replay it without the scenario file.
+Fixtures are created in order, can reference earlier ones, and are deleted in reverse order. A fixture's `delete` can also reference its own data, as `${fixtures.<its id>…}`. Without `data`, an inline fixture's data is the create response's `body`. An inline fixture's `delete` step is written to the ledger already interpolated, so sweep can replay it without the scenario file.
 
 ### 8.4 Interpolation
 
@@ -889,7 +894,9 @@ assert:
 
 ### 8.6 Validation
 
-The JSON Schema is generated from the zod definitions and shipped as `schema/scenario.json`, which gives editor autocompletion. `dye validate` checks scenario files without calling AWS, and errors give the file, line and column.
+The JSON Schema is generated from the zod definitions (`npm run schema`) as draft-07, which yaml-language-server reads best. It is shipped as `schema/scenario.json` and exported as `dye-test/schema/scenario.json`, which gives editor autocompletion.
+
+`dye validate` checks scenario files without calling AWS or needing credentials. It reports every problem in one pass, each with its file, line and column, in file order. It reads the config when there is one, for its `scenarios` globs and to check flow names against its `flows`.
 
 ### 8.7 Example
 

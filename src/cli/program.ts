@@ -10,6 +10,7 @@ import { type GlobalOptions, showEnvironment, useEnvironment } from './commands/
 import { login, type Spawn } from './commands/login'
 import { type SweepCommandOptions, sweepCommand } from './commands/sweep'
 import { type TailOptions, tail } from './commands/tail'
+import { validate } from './commands/validate'
 import { type CliIo, guarded, processIo } from './io'
 
 export interface ProgramDeps {
@@ -94,6 +95,15 @@ export function createProgram(deps: ProgramDeps = {}): Command {
     .action(
       guarded(io, async (options: SweepCommandOptions, command: Command) => {
         await sweepCommand(options, sessions, io, globals(command), sweepDeps)
+      }),
+    )
+
+  program
+    .command('validate [paths...]')
+    .description('check scenarios against the format, without calling AWS')
+    .action(
+      guarded(io, async (paths: string[], _options: unknown, command: Command) => {
+        await validate(paths, io, globals(command))
       }),
     )
 
