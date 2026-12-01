@@ -1,20 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { GetQueueUrlCommand, SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs'
-import {
-  type AdapterContext,
-  defineRef,
-  type RefName,
-  type SourceAdapter,
-  type SourceRef,
-} from '../../core/adapters'
+import { defineRef, type RefName, type SourceAdapter, type SourceRef } from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError } from '../../core/errors'
 import { type Duration, formatDuration, parseDuration } from '../../core/time/duration'
-import { clientFor } from '../clients'
+import { type ClientContext, clientFor } from '../clients'
 import { checkPutOptions, encodeText, messageAttributes, sendOptions } from '../encode'
 import { arnFor, checkedArn, checkRefName, explainAwsError } from '../resources'
 
-export function sqsClient(ctx: AdapterContext): SQSClient {
+export function sqsClient(ctx: ClientContext): SQSClient {
   return clientFor(ctx, 'sqs', (config) => new SQSClient(config))
 }
 

@@ -1,21 +1,626 @@
-import type { Resolved } from '../../core/adapters'
-import { DyeTapError } from '../../core/errors'
-import type { TapAdapter, TapOptions } from '../../core/taps/types'
+import { gunzipSync } from 'node:zlib'
+import {
+  ConfirmSubscriptionCommand,
+  ListSubscriptionsByTopicCommand,
+  SNSClient,
+  SubscribeCommand,
+} from '@aws-sdk/client-sns'
+import {
+  CreateQueueCommand,
+  DeleteMessageBatchCommand,
+  GetQueueUrlCommand,
+  ListQueueTagsCommand,
+  type Message,
+  ReceiveMessageCommand,
+  TagQueueCommand,
+} from '@aws-sdk/client-sqs'
+import type { Decode, Resolved } from '../../core/adapters'
+import { DyeConfigError, DyeTapError, errorSummary } from '../../core/errors'
+import { parsePath } from '../../core/match/path'
+import { hash8 } from '../../core/taps/paths'
+import type {
+  SlotLease,
+  TapAdapter,
+  TapHandle,
+  TapHostContext,
+  TapObservation,
+  TapOptions,
+  TapStats,
+} from '../../core/taps/types'
+import { ownSubscriptions } from '../allowlist'
+import { clientFor } from '../clients'
+import { decodeBody } from '../encode'
+import { explainAwsError } from '../resources'
+import { sqsClient } from '../sqs/index'
 import { snsAdapter } from './index'
+
+/** Tags on every tap queue (spec §9.3). */
+export const TAGS = {
+  managed: 'dye-test:managed',
+  owner: 'dye-test:owner',
+  host: 'dye-test:host',
+  topic: 'dye-test:topic',
+  created: 'dye-test:created',
+  heartbeat: 'dye-test:heartbeat',
+  subscription: 'dye-test:subscription',
+} as const
+
+const TAG_VALUE_MAX = 256
+const RECEIVE_WAIT_SECONDS = 20
+/**
+ * SQS can hand a message to a long poll whose client already went away (an aborted receive, a
+ * killed process). Asking for a short visibility timeout on every receive makes such a message
+ * visible again soon, instead of after the queue's 30 s.
+ */
+const RECEIVE_VISIBILITY_SECONDS = 5
+/** How long a paused tap lets its in-flight long poll run before aborting it. */
+const PAUSE_GRACE_MS = 2_000
+const CONFIRM_WITHIN_MS = 60_000
+const MAX_BACKOFF_MS = 30_000
+
+function snsClient(ctx: Pick<TapHostContext, 'awsConfig' | 'account' | 'log'>): SNSClient {
+  return clientFor(ctx, 'sns', (config) => new SNSClient(config))
+}
+
+/** The identity string: what makes two taps share a queue (spec §9.3). */
+function identityOf(target: Resolved, options: TapOptions): string {
+  const filter = options.filter ?? 'none'
+  // The dye-prefix policy is built from the correlate path, so it's part of what's shared.
+  const path = filter === 'dye-prefix' ? `|${options.correlate ?? ''}` : ''
+  return `${target.arn ?? target.target}|${filter}${path}`
+}
+
+/**
+ * The body filter policy for `filter: 'dye-prefix'` (spec §9.3): `$.body.order.id` becomes
+ * `{"order":{"id":[{"prefix":"dye-"}]}}`.
+ */
+export function dyePrefixPolicy(correlate: string | undefined): Record<string, unknown> {
+  const segments = correlate ? parsePath(correlate) : []
+  const [root, ...keys] = segments
+  if (root !== 'body' || keys.length === 0 || keys.some((k) => typeof k !== 'string')) {
+    throw new DyeConfigError(
+      `filter: 'dye-prefix' needs correlate to be a plain $.body.<key> path, got ${correlate ?? 'none'}.`,
+    )
+  }
+  let policy: unknown = [{ prefix: 'dye-' }]
+  for (const key of [...keys].reverse()) policy = { [key as string]: policy }
+  return policy as Record<string, unknown>
+}
+
+/** Only lets the topic send to the queue. */
+function queuePolicy(queueArn: string, topicArn: string): string {
+  return JSON.stringify({
+    Version: '2012-10-17',
+    Statement: [
+      {
+        Sid: 'dye-test-tap',
+        Effect: 'Allow',
+        Principal: { Service: 'sns.amazonaws.com' },
+        Action: 'sqs:SendMessage',
+        Resource: queueArn,
+        Condition: { ArnEquals: { 'aws:SourceArn': topicArn } },
+      },
+    ],
+  })
+}
+
+function isMissingQueue(error: unknown): boolean {
+  return /QueueDoesNotExist|NonExistentQueue/.test((error as { name?: string })?.name ?? '')
+}
+
+interface Queue {
+  name: string
+  url: string
+  arn: string
+  tags: Record<string, string>
+  created: boolean
+}
+
+/** Finds the leased queue, or creates it (spec §9.3). */
+async function ensureQueue(
+  ctx: TapHostContext,
+  name: string,
+  topicArn: string,
+  fifo: boolean,
+): Promise<Queue> {
+  const sqs = sqsClient(ctx)
+  const arn = `arn:${ctx.partition}:sqs:${ctx.environment.region}:${ctx.account}:${name}`
+  let url: string | undefined
+  try {
+    url = (await sqs.send(new GetQueueUrlCommand({ QueueName: name }))).QueueUrl
+  } catch (error) {
+    if (!isMissingQueue(error)) {
+      throw explainAwsError(error, { action: 'sqs:GetQueueUrl', resource: `Queue ${name}` })
+    }
+  }
+  if (url) {
+    const tags = (await sqs.send(new ListQueueTagsCommand({ QueueUrl: url }))).Tags ?? {}
+    if (tags[TAGS.managed] !== 'true') {
+      throw new DyeTapError(
+        `A queue named ${name} exists but isn't tagged ${TAGS.managed}=true, so dye-test won't use it (spec §1.4 R5).`,
+      )
+    }
+    return { name, url, arn, tags, created: false }
+  }
+  const now = new Date(ctx.clock.now()).toISOString()
+  const tags: Record<string, string> = {
+    [TAGS.managed]: 'true',
+    [TAGS.owner]: ctx.owner,
+    [TAGS.host]: ctx.hostTag,
+    [TAGS.created]: now,
+    [TAGS.heartbeat]: now,
+    ...(topicArn.length <= TAG_VALUE_MAX ? { [TAGS.topic]: topicArn } : {}),
+  }
+  try {
+    const out = await sqs.send(
+      new CreateQueueCommand({
+        QueueName: name,
+        Attributes: {
+          MessageRetentionPeriod: '300',
+          VisibilityTimeout: '30',
+          SqsManagedSseEnabled: 'true',
+          Policy: queuePolicy(arn, topicArn),
+          ...(fifo ? { FifoQueue: 'true' } : {}),
+        },
+        tags,
+      }),
+    )
+    url = out.QueueUrl
+  } catch (error) {
+    throw explainAwsError(error, { action: 'sqs:CreateQueue', resource: `Queue ${name}` })
+  }
+  if (!url) throw new DyeTapError(`CreateQueue returned no URL for ${name}.`)
+  return { name, url, arn, tags, created: true }
+}
+
+interface Subscription {
+  arn: string
+  created: boolean
+  pending: boolean
+}
+
+/** Finds the queue's subscription to the topic, or subscribes it (spec §9.3). */
+async function ensureSubscription(
+  ctx: TapHostContext,
+  queue: Queue,
+  topicArn: string,
+  policy: Record<string, unknown> | undefined,
+): Promise<Subscription> {
+  const sns = snsClient(ctx)
+  // The topic's own list is the truth: a subscription ARN in a tag can outlive a deleted and
+  // recreated topic (LocalStack still describes it), and then delivers nothing.
+  const found = await findSubscription(ctx, topicArn, queue.arn)
+  if (found) {
+    if (queue.tags[TAGS.subscription] !== found) {
+      await tagQueue(ctx, queue.url, { [TAGS.subscription]: found })
+    }
+    return { arn: found, created: false, pending: false }
+  }
+  let arn: string
+  try {
+    const out = await sns.send(
+      new SubscribeCommand({
+        TopicArn: topicArn,
+        Protocol: 'sqs',
+        Endpoint: queue.arn,
+        ReturnSubscriptionArn: true,
+        Attributes: {
+          // Off, so the envelope's Timestamp, MessageId and attributes arrive (spec §9.3).
+          RawMessageDelivery: 'false',
+          ...(policy
+            ? { FilterPolicy: JSON.stringify(policy), FilterPolicyScope: 'MessageBody' }
+            : {}),
+        },
+      }),
+    )
+    arn = out.SubscriptionArn ?? ''
+  } catch (error) {
+    throw explainAwsError(error, { action: 'sns:Subscribe', resource: `Topic ${topicArn}` })
+  }
+  const pending = !arn.startsWith('arn:')
+  if (!pending) {
+    ownSubscriptions.add(arn)
+    await tagQueue(ctx, queue.url, { [TAGS.subscription]: arn })
+  }
+  return { arn, created: true, pending }
+}
+
+/** The subscription delivering a topic to a queue, from `ListSubscriptionsByTopic`. */
+export async function findSubscription(
+  ctx: Pick<TapHostContext, 'awsConfig' | 'account' | 'log'>,
+  topicArn: string,
+  queueArn: string,
+): Promise<string | undefined> {
+  const sns = snsClient(ctx)
+  let token: string | undefined
+  do {
+    const out = await sns.send(
+      new ListSubscriptionsByTopicCommand({ TopicArn: topicArn, NextToken: token }),
+    )
+    for (const sub of out.Subscriptions ?? []) {
+      if (sub.Endpoint === queueArn && sub.SubscriptionArn?.startsWith('arn:')) {
+        ownSubscriptions.add(sub.SubscriptionArn)
+        return sub.SubscriptionArn
+      }
+    }
+    token = out.NextToken
+  } while (token)
+  return undefined
+}
+
+async function tagQueue(
+  ctx: Pick<TapHostContext, 'awsConfig' | 'account' | 'log'>,
+  url: string,
+  tags: Record<string, string>,
+): Promise<void> {
+  const fits = Object.fromEntries(
+    Object.entries(tags).filter(([, value]) => value.length <= TAG_VALUE_MAX),
+  )
+  if (Object.keys(fits).length === 0) return
+  await sqsClient(ctx).send(new TagQueueCommand({ QueueUrl: url, Tags: fits }))
+}
+
+interface Envelope {
+  Type?: string
+  MessageId?: string
+  TopicArn?: string
+  Subject?: string
+  Message?: string
+  Timestamp?: string
+  Token?: string
+  SequenceNumber?: string
+  MessageAttributes?: Record<string, { Type?: string; Value?: string }>
+}
+
+/**
+ * The SNS message as `body` (spec §7.4). SNS messages are text, so `gzip-json` reads the message as
+ * base64 first. Content that can't be decoded as asked keeps its text, with the reason in `meta`.
+ */
+function decodeMessage(
+  message: string,
+  decode: Decode | undefined,
+): { body: unknown; problem?: string } {
+  const bytes =
+    decode === 'gzip-json'
+      ? (() => {
+          try {
+            return gunzipSync(Buffer.from(message, 'base64'))
+          } catch {
+            return undefined
+          }
+        })()
+      : new TextEncoder().encode(message)
+  if (!bytes) return { body: message, problem: "its message isn't base64 gzip" }
+  const decoded = decodeBody(bytes, decode === 'gzip-json' ? 'json' : decode)
+  return 'body' in decoded ? { body: decoded.body } : { body: message, problem: decoded.problem }
+}
+
+export function toObservation(
+  envelope: Envelope,
+  decode: Decode | undefined,
+  observedAt: number,
+): TapObservation {
+  const { body, problem } = decodeMessage(envelope.Message ?? '', decode)
+  const attributes: Record<string, string> = {}
+  for (const [name, attribute] of Object.entries(envelope.MessageAttributes ?? {})) {
+    attributes[name] = String(attribute.Value ?? '')
+  }
+  return {
+    key: envelope.MessageId ?? `${envelope.Timestamp}|${envelope.Message}`,
+    body,
+    attributes,
+    meta: {
+      messageId: envelope.MessageId,
+      topicArn: envelope.TopicArn,
+      ...(envelope.Subject ? { subject: envelope.Subject } : {}),
+      ...(envelope.SequenceNumber ? { sequenceNumber: envelope.SequenceNumber } : {}),
+      ...(problem ? { decode: problem } : {}),
+    },
+    at: {
+      ms: Date.parse(envelope.Timestamp ?? '') || observedAt,
+      clock: 'aws',
+      precisionMs: 1,
+      source: 'sns Timestamp',
+    },
+    observedAt,
+    raw: envelope,
+  }
+}
+
+/** A leased tap queue and the loop that reads it. */
+class SnsTap implements TapHandle {
+  readonly createdAt: number
+  readonly #ctx: TapHostContext
+  readonly #topicArn: string
+  readonly #fifo: boolean
+  readonly #policy: Record<string, unknown> | undefined
+  readonly #decode: Decode | undefined
+  readonly #sink: (observation: TapObservation) => void
+  readonly #lease: SlotLease
+  #queue: Queue
+  #coversFrom: number
+  /** Messages SNS stamped before this were sent before the claim, and are discarded. */
+  readonly #discardBefore: number
+  readonly #stats: TapStats = { received: 0, throttles: 0, errors: 0 }
+  #paused = false
+  #released = false
+  #receive: AbortController | undefined
+  #resume: (() => void) | undefined
+  #heartbeat: ReturnType<typeof setInterval> | undefined
+  #grace: ReturnType<typeof setTimeout> | undefined
+  readonly #stop = new AbortController()
+
+  constructor(init: {
+    ctx: TapHostContext
+    topicArn: string
+    fifo: boolean
+    policy: Record<string, unknown> | undefined
+    decode: Decode | undefined
+    sink: (observation: TapObservation) => void
+    lease: SlotLease
+    queue: Queue
+    subscription: Subscription
+  }) {
+    this.#ctx = init.ctx
+    this.#topicArn = init.topicArn
+    this.#fifo = init.fifo
+    this.#policy = init.policy
+    this.#decode = init.decode
+    this.#sink = init.sink
+    this.#lease = init.lease
+    this.#queue = init.queue
+    const now = init.ctx.clock.now()
+    this.#discardBefore = now - init.ctx.leadMs
+    if (init.subscription.created) {
+      this.createdAt = now
+      this.#coversFrom = now + init.ctx.warmupMs
+    } else {
+      this.createdAt = Date.parse(init.queue.tags[TAGS.created] ?? '') || now
+      this.#coversFrom = this.#discardBefore
+    }
+  }
+
+  start(): void {
+    void this.#loop()
+    this.#heartbeat = setInterval(() => void this.heartbeat(), this.#ctx.heartbeatMs)
+    this.#heartbeat.unref?.()
+  }
+
+  coversFrom(): number {
+    return this.#coversFrom
+  }
+
+  stats(): TapStats {
+    return { ...this.#stats }
+  }
+
+  /**
+   * Stops issuing receives. The one in flight finishes and is ingested, so a run starting soon after
+   * loses nothing; only after a grace period with no run is it aborted, so the process can exit.
+   */
+  pause(): void {
+    this.#paused = true
+    if (this.#grace) return
+    this.#grace = setTimeout(() => {
+      this.#grace = undefined
+      if (this.#paused) this.#receive?.abort()
+    }, PAUSE_GRACE_MS)
+    this.#grace.unref?.()
+  }
+
+  resume(): void {
+    this.#paused = false
+    clearTimeout(this.#grace)
+    this.#grace = undefined
+    this.#resume?.()
+  }
+
+  async release(): Promise<void> {
+    if (this.#released) return
+    this.#released = true
+    this.#stop.abort()
+    this.#receive?.abort()
+    this.#resume?.()
+    clearInterval(this.#heartbeat)
+    clearTimeout(this.#grace)
+    await this.#lease.release()
+  }
+
+  /** Refreshes the heartbeat tag that sweep checks (spec §11.3). */
+  async heartbeat(): Promise<void> {
+    try {
+      await tagQueue(this.#ctx, this.#queue.url, {
+        [TAGS.heartbeat]: new Date(this.#ctx.clock.now()).toISOString(),
+      })
+    } catch (error) {
+      this.#ctx.log.debug(`tap heartbeat failed for ${this.#queue.name}: ${errorSummary(error)}`)
+    }
+  }
+
+  /**
+   * Waits for a pending subscription's confirmation message (cross-account topics), and confirms
+   * it. Until then the subscription delivers nothing.
+   */
+  async awaitConfirmation(): Promise<void> {
+    const deadline = this.#ctx.clock.now() + CONFIRM_WITHIN_MS
+    while (this.#ctx.clock.now() < deadline) {
+      const messages = await this.#receiveOnce(10)
+      for (const message of messages) {
+        const envelope = parseEnvelope(message)
+        if (envelope?.Type === 'SubscriptionConfirmation') {
+          await this.#confirm(envelope)
+          await this.#delete([message])
+          return
+        }
+      }
+      await this.#delete(messages)
+    }
+    throw new DyeTapError(
+      `The subscription from ${this.#queue.name} to ${this.#topicArn} is pending confirmation, and no confirmation arrived within ${CONFIRM_WITHIN_MS / 1000}s.`,
+      { hint: "Check that the topic's policy lets the test role subscribe (spec §16.1)." },
+    )
+  }
+
+  async #confirm(envelope: Envelope): Promise<void> {
+    const out = await snsClient(this.#ctx).send(
+      new ConfirmSubscriptionCommand({ TopicArn: this.#topicArn, Token: envelope.Token ?? '' }),
+    )
+    const arn = out.SubscriptionArn
+    if (arn) {
+      ownSubscriptions.add(arn)
+      await tagQueue(this.#ctx, this.#queue.url, { [TAGS.subscription]: arn })
+    }
+    this.#coversFrom = this.#ctx.clock.now() + this.#ctx.warmupMs
+  }
+
+  async #receiveOnce(waitSeconds: number): Promise<Message[]> {
+    const abort = new AbortController()
+    this.#receive = abort
+    try {
+      const out = await sqsClient(this.#ctx).send(
+        new ReceiveMessageCommand({
+          QueueUrl: this.#queue.url,
+          MaxNumberOfMessages: 10,
+          WaitTimeSeconds: waitSeconds,
+          VisibilityTimeout: RECEIVE_VISIBILITY_SECONDS,
+        }),
+        { abortSignal: abort.signal },
+      )
+      return out.Messages ?? []
+    } finally {
+      if (this.#receive === abort) this.#receive = undefined
+    }
+  }
+
+  async #loop(): Promise<void> {
+    let backoff = 1_000
+    while (!this.#released) {
+      if (this.#paused) {
+        await new Promise<void>((resolve) => {
+          this.#resume = resolve
+        })
+        this.#resume = undefined
+        continue
+      }
+      let messages: Message[]
+      try {
+        messages = await this.#receiveOnce(RECEIVE_WAIT_SECONDS)
+        backoff = 1_000
+      } catch (error) {
+        if (this.#released || (this.#paused && isAbort(error))) continue
+        this.#failed(error)
+        if (isMissingQueue(error)) await this.#recreate().catch((e: unknown) => this.#failed(e))
+        await this.#ctx.clock.sleep(backoff, this.#stop.signal).catch(() => {})
+        backoff = Math.min(backoff * 2, MAX_BACKOFF_MS)
+        continue
+      }
+      await this.#ingest(messages)
+    }
+  }
+
+  async #ingest(messages: Message[]): Promise<void> {
+    if (messages.length === 0) return
+    const now = this.#ctx.clock.now()
+    for (const message of messages) {
+      const envelope = parseEnvelope(message)
+      if (envelope?.Type === 'SubscriptionConfirmation') {
+        await this.#confirm(envelope).catch((e: unknown) => this.#failed(e))
+        continue
+      }
+      if (envelope?.Type !== 'Notification') continue
+      const at = Date.parse(envelope.Timestamp ?? '')
+      if (at < this.#discardBefore) continue
+      this.#stats.received++
+      this.#sink(toObservation(envelope, this.#decode, now))
+    }
+    await this.#delete(messages)
+  }
+
+  async #delete(messages: Message[]): Promise<void> {
+    if (messages.length === 0) return
+    try {
+      await sqsClient(this.#ctx).send(
+        new DeleteMessageBatchCommand({
+          QueueUrl: this.#queue.url,
+          Entries: messages.map((m, i) => ({ Id: String(i), ReceiptHandle: m.ReceiptHandle })),
+        }),
+      )
+    } catch (error) {
+      // They'll be delivered again after the visibility timeout, and counted as duplicates.
+      this.#failed(error)
+    }
+  }
+
+  /** The queue was deleted under us (another machine's sweep, by hand): make it again. */
+  async #recreate(): Promise<void> {
+    this.#queue = await ensureQueue(this.#ctx, this.#queue.name, this.#topicArn, this.#fifo)
+    const subscription = await ensureSubscription(
+      this.#ctx,
+      this.#queue,
+      this.#topicArn,
+      this.#policy,
+    )
+    if (subscription.created) this.#coversFrom = this.#ctx.clock.now() + this.#ctx.warmupMs
+  }
+
+  #failed(error: unknown): void {
+    this.#stats.errors++
+    this.#stats.lastError = errorSummary(error)
+    this.#stats.lastErrorAt = this.#ctx.clock.now()
+    this.#ctx.log.debug(`tap ${this.#queue.name}: ${this.#stats.lastError}`)
+  }
+}
+
+function isAbort(error: unknown): boolean {
+  return (error as { name?: string })?.name === 'AbortError'
+}
+
+function parseEnvelope(message: Message): Envelope | undefined {
+  try {
+    const value = JSON.parse(message.Body ?? '') as Envelope
+    return typeof value === 'object' && value !== null ? value : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** An SNS topic observed through a dye-test queue subscribed to it (spec §9.3). */
 export const snsTapAdapter: TapAdapter = {
   service: 'sns',
   scheme: 'sns',
   resolve: (ctx, name) => snsAdapter.resolve(ctx, name),
+  identity: identityOf,
 
-  identity(target: Resolved, options: TapOptions) {
-    const filter = options.filter ?? 'none'
-    // The dye-prefix policy is built from the correlate path, so it's part of what's shared.
-    return `${target.arn ?? target.target}|${filter}${filter === 'dye-prefix' ? `|${options.correlate ?? ''}` : ''}`
-  },
-
-  async open() {
-    throw new DyeTapError('SNS taps arrive in M3 step 2.')
+  async open(ctx, target, options, sink) {
+    const topicArn = target.arn ?? target.target
+    const policy = options.filter === 'dye-prefix' ? dyePrefixPolicy(options.correlate) : undefined
+    const base = `dyetest-${ctx.owner}-${ctx.hostTag}-${hash8(identityOf(target, options))}`
+    const lease = await ctx.claim(base)
+    try {
+      const name = `${base}-${lease.slot}${target.fifo ? '.fifo' : ''}`
+      const queue = await ensureQueue(ctx, name, topicArn, target.fifo)
+      const subscription = await ensureSubscription(ctx, queue, topicArn, policy)
+      const tap = new SnsTap({
+        ctx,
+        topicArn,
+        fifo: target.fifo,
+        policy,
+        decode: options.decode,
+        sink,
+        lease,
+        queue,
+        subscription,
+      })
+      if (!queue.created) await tap.heartbeat()
+      if (subscription.pending) await tap.awaitConfirmation()
+      tap.start()
+      ctx.log.debug(
+        `tap ${name} on ${topicArn}: ${subscription.created ? 'new subscription' : 'reused'}`,
+      )
+      return tap
+    } catch (error) {
+      await lease.release()
+      throw error
+    }
   },
 }

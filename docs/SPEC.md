@@ -194,7 +194,7 @@ docs/              SPEC.md, iam/
 | `dye.config.{ts,mts,js,mjs}` at the project root | yes | The team's shared setup: environments, account ids, APIs, flows, fixtures, defaults. |
 | `.dye/` next to the config file | no (gitignore the whole folder) | Machine-local files: `state.json` (current environment), `local.json` (personal overrides, §4.3), `ledger/`, `runs/` (reports). |
 | `~/.aws/config` | n/a | The AWS profiles dye-test detects (§5.1). This is the only machine-wide configuration dye-test reads. |
-| `<OS cache dir>/dye/` | n/a | Internal tap lock files (§9.3). They are machine-wide, not per project, because tap queue names are per owner, host and topic, not per repo. Users never edit them. |
+| `<user cache dir>/dye-test/` | n/a | Internal tap lock files, in `locks/` (§9.3). They are machine-wide, not per project, because tap queue names are per owner, host and topic, not per repo. Users never edit them. `DYE_CACHE_DIR` moves the directory. |
 
 There is no user-wide dye-test config file in 0.1. Profile detection covers the main personal setting, and environment variables in a shell profile (`DYE_OWNER`, `DYE_PROFILE`) cover settings a person wants in every repo. A user-wide file can be added later without breaking anything.
 
@@ -972,26 +972,34 @@ The CLI always uses one in-process tap host for all of its scenarios.
 **Resources.** One SQS queue per (host, owner, topic, filter, slot):
 
 - **Name:** `dyetest-<owner>-<host>-<hash8(topicArn + filter)>-<slot>`, with a `.fifo` suffix for FIFO topics.
-- **Attributes:** `MessageRetentionPeriod` 300 s, `VisibilityTimeout` 30 s, SSE-SQS. The queue policy only lets that topic send (`sqs:SendMessage` with `aws:SourceArn` = the topic ARN).
+- **Attributes:** `MessageRetentionPeriod` 300 s, `VisibilityTimeout` 30 s, SSE-SQS. The queue policy only lets that topic send (`sqs:SendMessage` with `aws:SourceArn` = the topic ARN). A FIFO topic gets a FIFO queue.
 - **Tags:** `dye-test:managed=true`, `dye-test:owner`, `dye-test:host`, `dye-test:topic`, `dye-test:created`, `dye-test:heartbeat`, and `dye-test:subscription` when the ARN fits in 256 characters.
-- **Subscription:** protocol `sqs` with `RawMessageDelivery=false`, so the envelope's `Timestamp`, `MessageId` and message attributes arrive. If the subscription is pending confirmation (cross-account topics), dye-test reads the `SubscriptionConfirmation` message from the queue and calls `ConfirmSubscription`.
+- **Subscription:** protocol `sqs` with `RawMessageDelivery=false`, so the envelope's `Timestamp`, `MessageId` and message attributes arrive. If the subscription is pending confirmation (cross-account topics), dye-test reads the `SubscriptionConfirmation` message from the queue and calls `ConfirmSubscription`, failing with a `DyeTapError` if none arrives within 60 s.
+- **Unsubscribing (R5):** `Unsubscribe` only names a subscription, so dye-test's client only allows ARNs it has seen pointing at one of its own queues, in `Subscribe`, `ConfirmSubscription` or `ListSubscriptionsByTopic` output.
 
 **Leasing** lets later invocations on the same host reuse a tap.
 
 - **Claiming a slot:** slots are claimed with a lock file at `<user cache dir>/dye-test/locks/<queue>.lock`.
-  - The file is created with `O_EXCL` and holds the process id and start time; it is stale if that process is dead.
+  - The file is created atomically (written aside, then hard-linked into place) and holds the process id; it is stale if that process is dead.
+  - A stale lock is taken over through a short-lived `.takeover` guard file, so two claimers can't both break it and both hold the slot.
   - Slot 0 is tried first, then 1, 2 and so on, so two processes on one host never share a queue.
-- **On claim:** check that the queue and subscription still exist (`GetQueueAttributes`, `GetSubscriptionAttributes`), and recreate whatever is missing. Discard messages whose SNS `Timestamp` is older than the claim.
+  - A normal exit removes the process's lock files.
+- **On claim:** check that the queue still exists and is tagged as dye-test's (`GetQueueUrl`, `ListQueueTags`), and that the topic still lists its subscription (`ListSubscriptionsByTopic`). Recreate whatever is missing. A queue named `dyetest-*` without the managed tag is refused. Discard messages whose SNS `Timestamp` is more than the 5 s lead older than the claim.
 - **While held:**
-  - long-poll (20 s wait, 10 messages per receive);
+  - long-poll (20 s wait, 10 messages per receive), asking for a 5 s visibility timeout on each receive;
   - delete each message once ingested;
-  - refresh the heartbeat tag every 5 minutes.
+  - refresh the heartbeat tag every 5 minutes;
+  - while no run is active, issue no new receives. The one in flight finishes and is ingested; only after a 2 s grace is it aborted, so the process can exit.
+
+  SQS can hand a message to a long poll whose client has gone (an aborted receive, a killed process). The short per-receive visibility timeout makes such a message visible again within 5 s, rather than after the queue's 30 s.
 - **On release:** delete the lock file and leave the queue and subscription for the next invocation. Taps idle for longer than `taps.maxIdle` (default 2 h) are removed by sweep (§11.3).
 
 **Readiness.**
 
 - A reused tap is ready immediately.
-- A new subscription is ready `taps.warmup` after it is created. The default is 10 s, to be measured in M3. There is no safe way to check delivery directly: publishing a test message to an application topic would reach the application's own subscribers.
+- A new subscription is ready `taps.warmup` after it is created. The default is 10 s on real AWS, to be measured in M5, and 1 s on emulators, which deliver at once. There is no safe way to check delivery directly: publishing a test message to an application topic would reach the application's own subscribers.
+
+**Decoding.** SNS messages are text, so `decode` applies to the message's UTF-8 bytes, except `gzip-json`, which reads the message as base64 first. A message that can't be decoded as asked keeps its text as `body`, with the reason in `meta.decode`.
 
 **Filtering.**
 
@@ -1236,6 +1244,7 @@ dye tail kinesis://orders-in-dev --since 10m --partition-key <key>
 - `DYE_LOG` (`debug` | `info` | `warn`);
 - `DYE_TRACE` (`always` | `failures`);
 - `DYE_TEST_BROKER` (internal);
+- `DYE_CACHE_DIR`, where tap lock files go (default: the user cache directory, §4.1);
 - `AWS_ENDPOINT_URL`, used only for LocalStack environments (§5.1).
 
 ---
@@ -1409,7 +1418,8 @@ Both platforms need the following:
 | HTTP request timeout | 10 s |
 | SNS tap receive | 20 s long poll, 10 messages |
 | SNS tap queue | retention 300 s, visibility 30 s, SSE-SQS |
-| SNS tap warm-up (new subscription) | 10 s (to be measured, §20) |
+| SNS tap warm-up (new subscription) | 10 s on real AWS (to be measured, §20); 1 s on emulators |
+| SNS tap receive visibility | 5 s per receive |
 | Tap heartbeat | 5 min |
 | Tap `maxIdle` | 2 h |
 | Kinesis tap poll interval | 2 s per shard |
@@ -1502,6 +1512,12 @@ Each milestone ends with its exit check passing in CI.
    - Publishing to SNS FIFO topics works.
    - S3 conditional writes (`IfNoneMatch: '*'`) are refused for an existing key, as on AWS.
    - DynamoDB accepts a table ARN as `TableName`.
+   **Found in M3:**
+   - SNS message-body filter policies (`FilterPolicyScope: MessageBody`) work.
+   - The SQS envelope carries `Timestamp`, `MessageId`, `MessageAttributes` and, for FIFO topics, `SequenceNumber`; FIFO topics deliver to FIFO queues.
+   - `GetSubscriptionAttributes` still describes a subscription after its topic is deleted (AWS answers NotFound), so taps check a reused subscription with `ListSubscriptionsByTopic`.
+   - An aborted long poll can still take the next message, which then stays invisible for the visibility timeout. Taps ask for 5 s per receive.
+   - `ListShards` with a `FROM_TIMESTAMP` filter and `AT_TIMESTAMP` iterators work.
 4. **Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.

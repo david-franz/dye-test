@@ -6,7 +6,7 @@ import {
   SQSClient,
 } from '@aws-sdk/client-sqs'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ALLOWLISTS, checkCommand, ownQueue } from '../../../src/aws/allowlist'
+import { ALLOWLISTS, checkCommand, ownQueue, ownSubscriptions } from '../../../src/aws/allowlist'
 import { clientFor, describeTarget, guardClient } from '../../../src/aws/clients'
 import { DyeGuardError } from '../../../src/core/errors'
 import { createLogger } from '../../../src/core/log'
@@ -47,7 +47,7 @@ describe('checkCommand', () => {
   it('blocks anything else, naming the command and what the client may send', () => {
     expect(() => checkCommand('sqs', 'PurgeQueue', {})).toThrow(DyeGuardError)
     expect(() => checkCommand('sqs', 'PurgeQueue', {})).toThrow(
-      'dye-test blocked sqs:PurgeQueue: its sqs client only sends GetQueueUrl, SendMessage (hard rules, spec §1.4).',
+      'dye-test blocked sqs:PurgeQueue: its sqs client only sends GetQueueUrl, SendMessage, CreateQueue, ListQueues, GetQueueAttributes, ReceiveMessage, DeleteMessage, DeleteMessageBatch, ListQueueTags, TagQueue, DeleteQueue (hard rules, spec §1.4).',
     )
     expect(() => checkCommand('sts', 'AssumeRole', {})).toThrow(DyeGuardError)
     expect(() => checkCommand('s3', 'toString', {})).toThrow(DyeGuardError)
@@ -69,11 +69,50 @@ describe('checkCommand', () => {
   })
 
   it('never lets a service client configure application resources', () => {
+    const own = 'arn:aws:sns:us-east-1:111111111111:events:sub-1'
+    ownSubscriptions.add(own)
+    // An input that passes every rule: dye-test's own queue and subscription.
+    const input = {
+      QueueUrl: QUEUE.replace('orders', 'dyetest-me-abc123-11111111-0'),
+      QueueName: 'dyetest-me-abc123-11111111-0',
+      QueueNamePrefix: 'dyetest-me-',
+      tags: { 'dye-test:managed': 'true' },
+      Protocol: 'sqs',
+      Endpoint: 'arn:aws:sqs:us-east-1:111111111111:dyetest-me-abc123-11111111-0',
+      SubscriptionArn: own,
+    }
     for (const [service, allowlist] of Object.entries(ALLOWLISTS)) {
       for (const command of Object.keys(allowlist)) {
-        expect(forbiddenReason({ service: service as never, command, input: {} })).toBeUndefined()
+        expect(() => checkCommand(service as never, command, input)).not.toThrow()
+        expect(forbiddenReason({ service: service as never, command, input })).toBeUndefined()
       }
     }
+  })
+
+  it("only lets taps touch dye-test's own queues and subscriptions", () => {
+    const app = { QueueUrl: QUEUE, QueueName: 'orders', tags: {} }
+    for (const command of ['ReceiveMessage', 'DeleteMessage', 'DeleteQueue', 'TagQueue']) {
+      expect(() => checkCommand('sqs', command, app)).toThrow("orders isn't a dye-test queue")
+    }
+    expect(() => checkCommand('sqs', 'CreateQueue', { QueueName: 'orders' })).toThrow(
+      "orders isn't named dyetest-*",
+    )
+    expect(() => checkCommand('sqs', 'CreateQueue', { QueueName: 'dyetest-x' })).toThrow(
+      'a new queue must be tagged dye-test:managed=true',
+    )
+    expect(() => checkCommand('sqs', 'ListQueues', {})).toThrow('needs QueueNamePrefix')
+    expect(() =>
+      checkCommand('sns', 'Subscribe', {
+        Protocol: 'sqs',
+        Endpoint: 'arn:aws:sqs:us-east-1:111111111111:orders',
+      }),
+    ).toThrow("only dye-test's own queues")
+    expect(() =>
+      checkCommand('sns', 'Subscribe', { Protocol: 'lambda', Endpoint: 'arn:x:dyetest-x' }),
+    ).toThrow("only dye-test's own queues")
+    expect(() =>
+      checkCommand('sns', 'Unsubscribe', { SubscriptionArn: 'arn:aws:sns:us-east-1:1:app:sub' }),
+    ).toThrow("isn't a subscription dye-test has seen on one of its own queues")
   })
 })
 
