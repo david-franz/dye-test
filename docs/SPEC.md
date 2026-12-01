@@ -162,7 +162,7 @@ Keep the list short.
   - `jiti`, which loads `dye.config.ts`;
   - `commander` and `picocolors`.
 - **Built-ins:** HTTP uses Node's built-in `fetch`, and UUIDs come from `node:crypto`. ULIDs are implemented in-house.
-- **Tooling:** TypeScript in strict mode, tsup, Vitest, Biome, Changesets and GitHub Actions. Use npm.
+- **Tooling:** TypeScript in strict mode, tsdown (tsup's maintained successor), Vitest, Biome, Changesets and GitHub Actions. Use npm. `npm run build` also checks the package exports with publint and attw.
 
 ### 3.4 Repository layout
 
@@ -1413,7 +1413,7 @@ Each milestone ends with its exit check passing in CI.
 
 | # | Scope | Exit check |
 | --- | --- | --- |
-| **M0** Scaffold | Package layout, tsup, Vitest, Biome, Changesets, GitHub Actions, LocalStack docker-compose (pinned 4.x), LICENSE, CONTRIBUTING | CI green on a trivial test |
+| **M0** Scaffold | Package layout, tsdown, Vitest, Biome, Changesets, GitHub Actions, LocalStack docker-compose (pinned 4.x), LICENSE, CONTRIBUTING | CI green on a trivial test |
 | **M1** Core + HTTP | Config, `.dye/` and layering; environment selection; credentials with profile detection; account guard; readiness gate; `login` and `env`; run context; ids and dyes; durations, paths, matchers; `eventually` (fixed and backoff intervals); cleanup registry; fixtures and local ledger; trace and console output; error formatting; HTTP client with SigV4; `run.fetch`; `dye.run()` | A TypeScript test creates a fixture over HTTP, `eventually`-asserts, cleans up and prints a trace, against a local HTTP stub. It also does the same through an openapi-fetch client using `run.fetch` |
 | **M2** AWS sources + lookups | Resource resolution and ARN guard; command allowlist middleware; Kinesis, SQS, SNS, S3 and DynamoDB puts (S3 and DynamoDB auto-cleanup; ledger descriptors); Kinesis readback; DynamoDB and S3 lookups; `run.aws.config` | LocalStack integration tests for every adapter |
 | **M3** Taps | Tap host; SNS tap (create, lease, lock, heartbeat, warm-up, confirm, FIFO, prefix filter); Kinesis tap (shard selection, read budget, backoff, resharding); ring buffer and near misses; `never`; sweep of taps and ledger (`dye sweep`); `dye tail`; broker with Vitest and Jest setups | Two concurrent processes on one topic both pass on LocalStack; a killed run is cleaned up by sweep; `tail` shows live messages; warm-up measured on real AWS |

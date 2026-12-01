@@ -1,0 +1,89 @@
+{
+  "name": "dye-test",
+  "version": "0.0.0",
+  "description": "End-to-end tests for event-driven systems on AWS: inject marked data, follow it through the pipeline, and see which hop broke or was slow.",
+  "keywords": [
+    "aws",
+    "testing",
+    "e2e",
+    "end-to-end",
+    "integration-testing",
+    "event-driven",
+    "kinesis",
+    "sns",
+    "sqs",
+    "s3",
+    "dynamodb",
+    "localstack"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "dye": "./dist/cli.mjs",
+    "dye-test": "./dist/cli.mjs"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./aws": {
+      "import": "./dist/aws.mjs",
+      "require": "./dist/aws.cjs"
+    },
+    "./vitest": {
+      "import": "./dist/vitest/index.mjs",
+      "require": "./dist/vitest/index.cjs"
+    },
+    "./vitest/setup": {
+      "import": "./dist/vitest/setup.mjs",
+      "require": "./dist/vitest/setup.cjs"
+    },
+    "./jest/setup": {
+      "import": "./dist/jest/setup.mjs",
+      "require": "./dist/jest/setup.cjs"
+    },
+    "./jest/teardown": {
+      "import": "./dist/jest/teardown.mjs",
+      "require": "./dist/jest/teardown.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "dev": "tsdown --watch",
+    "typecheck": "tsc",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "test": "vitest run --project unit",
+    "test:watch": "vitest --project unit",
+    "test:integration": "vitest run --project integration",
+    "check": "npm run lint && npm run typecheck && npm test && npm run build",
+    "localstack:up": "docker compose up -d --wait",
+    "localstack:down": "docker compose down",
+    "changeset": "changeset"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/core": "^0.18.5",
+    "@aws-sdk/client-sts": "^3.1181.0",
+    "@biomejs/biome": "^2.6.9",
+    "@changesets/cli": "^3.1.0",
+    "@types/node": "^22.20.7",
+    "publint": "^0.3.25",
+    "tsdown": "^0.23.7",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "commander": "^15.1.0"
+  }
+}
