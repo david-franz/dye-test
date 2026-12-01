@@ -557,8 +557,11 @@ Key and name functions receive `{ dye, dyes, vars, environment }`.
 How payloads are encoded:
 
 - **General:** objects are sent as JSON, strings as UTF-8, and `Uint8Array` as raw bytes.
-- **S3:** the default content type follows the payload.
-- **FIFO:** a queue or topic is treated as FIFO when its name ends in `.fifo`.
+- **SQS and SNS:** message bodies are text, so a `Uint8Array` payload is a `DyeConfigError`.
+- **S3:** the default content type follows the payload: `application/json`, `text/plain; charset=utf-8` or `application/octet-stream`.
+- **DynamoDB:** the payload is the item, an object; `undefined` attributes are dropped.
+- **FIFO:** a queue or topic is treated as FIFO when its name ends in `.fifo`. `delay` on a FIFO queue is a `DyeConfigError`, because SQS doesn't allow per-message delays there.
+- **Options:** a put option that doesn't apply to the source (for example `delay` on SNS) is a `DyeConfigError` rather than being ignored.
 
 Auto-cleanups run at teardown and are also written to the ledger (§11). `cleanup: false` skips them.
 
@@ -1467,7 +1470,11 @@ Each milestone ends with its exit check passing in CI.
 
 1. **SNS warm-up:** how long until a new SQS subscription reliably receives messages? Measure on real AWS in M3, then set `taps.warmup`.
 2. **Broker address:** does `DYE_TEST_BROKER`, set in global setup, reach Vitest (threads and forks pools) and Jest workers? If not, use Vitest `provide` plus a Jest-specific mechanism.
-3. **LocalStack 4.x fidelity:** message-body filter policies, FIFO topic subscriptions, `ListShards` filters. **Found in M2:** LocalStack 4.14 accepts `ExpectedBucketOwner` but doesn't enforce it (a wrong owner gets 404 rather than 403), so the owner check is only proven on real AWS (M5).
+3. **LocalStack 4.x fidelity:** message-body filter policies, FIFO topic subscriptions, `ListShards` filters. **Found in M2:**
+   - LocalStack 4.14 accepts `ExpectedBucketOwner` but doesn't enforce it: a wrong owner gets 404 rather than 403. So the owner check is only proven on real AWS (M5).
+   - Kinesis readback with `AT_SEQUENCE_NUMBER` works.
+   - Publishing to SNS FIFO topics works.
+   - DynamoDB accepts a table ARN as `TableName`.
 4. **Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.

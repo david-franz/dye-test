@@ -13,7 +13,7 @@ import type {
   Resolved,
   SourceRef,
 } from '../adapters'
-import { isCheckpointRef, isSourceRef } from '../adapters'
+import { isCheckpointRef, isSourceRef, requestMidpoint } from '../adapters'
 import { assertArnAllowed } from '../arn'
 import type { Fixture, FixtureContext, Json } from '../cleanup/fixture'
 import { LocalLedger } from '../cleanup/ledger'
@@ -335,12 +335,7 @@ class RunContext implements Run {
       throw error
     }
     const ended = this.#clock.now()
-    const at = outcome.at ?? {
-      ms: Math.round((started + ended) / 2),
-      clock: 'local' as const,
-      precisionMs: Math.ceil((ended - started) / 2),
-      source: 'request midpoint',
-    }
+    const at = outcome.at ?? requestMidpoint(started, ended)
 
     const descriptor = outcome.cleanup
     if (descriptor && options.cleanup !== false) {

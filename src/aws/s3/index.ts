@@ -1,4 +1,6 @@
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import {
+  type AdapterContext,
   type CheckpointOptions,
   type CheckpointRef,
   defineRef,
@@ -10,7 +12,13 @@ import {
 } from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError } from '../../core/errors'
-import { checkedArn, checkRefName } from '../resources'
+import { clientFor } from '../clients'
+import { checkPutOptions, encodePayload, MARKER, sendOptions } from '../encode'
+import { checkedArn, checkRefName, explainAwsError } from '../resources'
+
+export function s3Client(ctx: AdapterContext): S3Client {
+  return clientFor(ctx, 's3', (config) => new S3Client(config))
+}
 
 export const s3Adapter: SourceAdapter & LookupAdapter = {
   service: 's3',
@@ -38,8 +46,41 @@ export const s3Adapter: SourceAdapter & LookupAdapter = {
     }
   },
 
-  async put() {
-    throw new DyeConfigError('S3 puts arrive in M2 step 2.')
+  async put(ctx, target, { payload, options, marker }) {
+    checkPutOptions('S3', options, ['key', 'contentType', 'metadata'])
+    const key = options.key
+    if (typeof key !== 'string' || key === '') {
+      throw new DyeConfigError(
+        `S3 puts need a key: pass { key }, or give the bucket one with s3.bucket(name, { key }).`,
+      )
+    }
+    const { bytes, contentType } = encodePayload(payload, 'S3')
+    let out: { ETag?: string; VersionId?: string }
+    try {
+      out = await s3Client(ctx).send(
+        new PutObjectCommand({
+          Bucket: target.target,
+          Key: key,
+          Body: bytes,
+          ContentType: options.contentType ?? contentType,
+          Metadata: { ...options.metadata, ...(marker ? { [MARKER]: marker } : {}) },
+        }),
+        sendOptions(ctx),
+      )
+    } catch (error) {
+      throw explainAwsError(error, {
+        action: 's3:PutObject',
+        resource: `s3://${target.name}/${key}`,
+      })
+    }
+    return {
+      meta: {
+        bucket: target.name,
+        key,
+        ...(out.ETag ? { etag: out.ETag } : {}),
+        ...(out.VersionId ? { versionId: out.VersionId } : {}),
+      },
+    }
   },
 
   async lookup() {

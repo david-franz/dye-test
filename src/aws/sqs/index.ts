@@ -1,4 +1,5 @@
-import { GetQueueUrlCommand, SQSClient } from '@aws-sdk/client-sqs'
+import { randomUUID } from 'node:crypto'
+import { GetQueueUrlCommand, SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs'
 import {
   type AdapterContext,
   defineRef,
@@ -8,7 +9,9 @@ import {
 } from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError } from '../../core/errors'
+import { type Duration, formatDuration, parseDuration } from '../../core/time/duration'
 import { clientFor } from '../clients'
+import { checkPutOptions, encodeText, messageAttributes, sendOptions } from '../encode'
 import { arnFor, checkedArn, checkRefName, explainAwsError } from '../resources'
 
 export function sqsClient(ctx: AdapterContext): SQSClient {
@@ -57,9 +60,52 @@ export const sqsAdapter: SourceAdapter = {
     }
   },
 
-  async put() {
-    throw new DyeConfigError('SQS puts arrive in M2 step 2.')
+  async put(ctx, target, { payload, options, marker, dye }) {
+    checkPutOptions('SQS', options, ['attributes', 'groupId', 'dedupId', 'delay'])
+    if (target.fifo && options.delay !== undefined) {
+      throw new DyeConfigError(
+        `Queue ${target.name} is FIFO, and SQS doesn't allow a per-message delay on FIFO queues.`,
+      )
+    }
+    const attributes = messageAttributes(options.attributes, marker, ctx)
+    const delay = options.delay !== undefined ? delaySeconds(options.delay) : undefined
+    let out: { MessageId?: string; SequenceNumber?: string }
+    try {
+      out = await sqsClient(ctx).send(
+        new SendMessageCommand({
+          QueueUrl: target.target,
+          MessageBody: encodeText(payload, 'SQS'),
+          ...(attributes ? { MessageAttributes: attributes } : {}),
+          ...(delay !== undefined ? { DelaySeconds: delay } : {}),
+          ...(target.fifo
+            ? {
+                MessageGroupId: options.groupId ?? dye,
+                MessageDeduplicationId: options.dedupId ?? randomUUID(),
+              }
+            : {}),
+          ...(!target.fifo && options.groupId ? { MessageGroupId: options.groupId } : {}),
+        }),
+        sendOptions(ctx),
+      )
+    } catch (error) {
+      throw explainAwsError(error, { action: 'sqs:SendMessage', resource: `Queue ${target.name}` })
+    }
+    return {
+      meta: {
+        messageId: out.MessageId,
+        ...(out.SequenceNumber ? { sequenceNumber: out.SequenceNumber } : {}),
+      },
+    }
   },
+}
+
+/** SQS delays are whole seconds, up to 15 minutes. */
+function delaySeconds(delay: Duration): number {
+  const ms = parseDuration(delay, 'delay')
+  if (ms % 1000 !== 0 || ms > 900_000) {
+    throw new DyeConfigError(`delay must be whole seconds, up to 15m (got ${formatDuration(ms)}).`)
+  }
+  return ms / 1000
 }
 
 /**

@@ -1,4 +1,7 @@
+import { randomUUID } from 'node:crypto'
+import { PublishCommand, SNSClient } from '@aws-sdk/client-sns'
 import {
+  type AdapterContext,
   type CheckpointOptions,
   type CheckpointRef,
   defineRef,
@@ -8,7 +11,9 @@ import {
 } from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError } from '../../core/errors'
-import { arnFor, checkedArn, checkRefName } from '../resources'
+import { clientFor } from '../clients'
+import { checkPutOptions, encodeText, messageAttributes, sendOptions } from '../encode'
+import { arnFor, checkedArn, checkRefName, explainAwsError } from '../resources'
 
 export const snsAdapter: SourceAdapter = {
   service: 'sns',
@@ -39,9 +44,40 @@ export const snsAdapter: SourceAdapter = {
     }
   },
 
-  async put() {
-    throw new DyeConfigError('SNS puts arrive in M2 step 2.')
+  async put(ctx, target, { payload, options, marker, dye }) {
+    checkPutOptions('SNS', options, ['attributes', 'subject', 'groupId', 'dedupId'])
+    const attributes = messageAttributes(options.attributes, marker, ctx)
+    let out: { MessageId?: string; SequenceNumber?: string }
+    try {
+      out = await snsClient(ctx).send(
+        new PublishCommand({
+          TopicArn: target.target,
+          Message: encodeText(payload, 'SNS'),
+          ...(options.subject ? { Subject: options.subject } : {}),
+          ...(attributes ? { MessageAttributes: attributes } : {}),
+          ...(target.fifo
+            ? {
+                MessageGroupId: options.groupId ?? dye,
+                MessageDeduplicationId: options.dedupId ?? randomUUID(),
+              }
+            : {}),
+        }),
+        sendOptions(ctx),
+      )
+    } catch (error) {
+      throw explainAwsError(error, { action: 'sns:Publish', resource: `Topic ${target.name}` })
+    }
+    return {
+      meta: {
+        messageId: out.MessageId,
+        ...(out.SequenceNumber ? { sequenceNumber: out.SequenceNumber } : {}),
+      },
+    }
   },
+}
+
+function snsClient(ctx: AdapterContext): SNSClient {
+  return clientFor(ctx, 'sns', (config) => new SNSClient(config))
 }
 
 /** An SNS topic as a checkpoint: observed by a tap queue (spec §9.3, M3). */

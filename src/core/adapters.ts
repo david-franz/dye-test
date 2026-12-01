@@ -159,6 +159,16 @@ export interface PutInput {
   dye: string
 }
 
+/** A local time for a request: its midpoint, give or take half its duration (spec §10). */
+export function requestMidpoint(startedMs: number, endedMs: number): Timestamp {
+  return {
+    ms: Math.round((startedMs + endedMs) / 2),
+    clock: 'local',
+    precisionMs: Math.ceil((endedMs - startedMs) / 2),
+    source: 'request midpoint',
+  }
+}
+
 export interface PutOutcome {
   /** An AWS-assigned time, or the adapter's own measurement. Default: the request's midpoint. */
   at?: Timestamp
