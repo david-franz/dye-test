@@ -122,7 +122,7 @@ dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or
 
 | Import | Contents |
 | --- | --- |
-| `dye-test` | `defineConfig`, `defineFlow`, `defineFixture`, `dye`, types and errors. Cloud-neutral. |
+| `dye-test` | `defineConfig`, `defineFlow`, `defineFixture`, `dye`, types and errors. The core behind it is cloud-neutral; this entry wires in the AWS credential provider and account guard. |
 | `dye-test/aws` | Adapter factories: `kinesis`, `sns`, `sqs`, `s3`, `dynamodb`. |
 | `dye-test/vitest` | `yamlSuite()` (§7.11). |
 | `dye-test/vitest/setup` | Vitest `globalSetup` module (§7.11). |
@@ -131,7 +131,7 @@ dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or
 
 The CLI is called `dye` throughout this spec. One catch: the npm package named `dye` belongs to someone else. So `npx dye …` *before* dye-test is installed would fetch the wrong package. First-run instructions therefore use `npx dye-test init`. Once dye-test is installed locally, `npx dye` resolves to it.
 
-Code in `src/core` must not import any `@aws-sdk/*` package; a lint rule enforces this. That keeps a later split into `@dye-test/core` and `@dye-test/aws` mechanical, and leaves room for non-AWS adapters (Kafka, other clouds) *later*.
+Code in `src/core` must not import any `@aws-sdk/*` package; a lint rule enforces this. Core defines the interfaces it needs (credentials, identity check, request signing), `src/aws` implements them, and `src/index.ts` wires the two together. That keeps a later split into `@dye-test/core` and `@dye-test/aws` mechanical, and leaves room for non-AWS adapters (Kafka, other clouds) *later*.
 
 ### 3.2 Components
 
