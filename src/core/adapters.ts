@@ -56,7 +56,13 @@ export interface Observation {
   raw: unknown
 }
 
-export type ObservationMatcher = Matcher | ((observation: Observation) => boolean)
+/**
+ * How a checkpoint checks what it saw (spec §7.8): a subset pattern over the observation's fields,
+ * e.g. `{ body: { status: 'STORED' } }`, or a function (TypeScript only).
+ */
+export type ObservationMatcher =
+  | ((observation: Observation) => boolean)
+  | { readonly [field: string]: Matcher }
 
 /** A resource after resolution in the session's account and region (spec §4.4). */
 export interface Resolved {
@@ -170,6 +176,15 @@ export function requestMidpoint(startedMs: number, endedMs: number): Timestamp {
   }
 }
 
+/**
+ * A remote time known only to the whole second, truncated (S3 `LastModified`, epoch seconds): the
+ * event happened somewhere in the following second, so it's recorded as that second's midpoint,
+ * ±500 ms. Using the truncated value itself would put it up to a second too early (spec §10).
+ */
+export function wholeSecond(secondStartMs: number, source: string): Timestamp {
+  return { ms: secondStartMs + 500, clock: 'aws', precisionMs: 500, source }
+}
+
 export interface PutOutcome {
   /** An AWS-assigned time, or the adapter's own measurement. Default: the request's midpoint. */
   at?: Timestamp
@@ -188,7 +203,13 @@ export interface LookupQuery {
 }
 
 export type LookupResult =
-  | { found: true; observation: Omit<Observation, 'checkpoint' | 'observedAt' | 'duplicates'> }
+  | {
+      found: true
+      /** Without `at`, the run uses when it saw it, give or take the poll interval (spec §10). */
+      observation: Omit<Observation, 'checkpoint' | 'observedAt' | 'duplicates' | 'at'> & {
+        at?: Timestamp
+      }
+    }
   /** `state` describes what was there instead, for diagnostics. */
   | { found: false; state?: string }
 

@@ -1,4 +1,10 @@
-import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3'
 import {
   type AdapterContext,
   type CheckpointOptions,
@@ -9,11 +15,12 @@ import {
   type RefName,
   type SourceAdapter,
   type SourceRef,
+  wholeSecond,
 } from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError, DyeGuardError } from '../../core/errors'
 import { clientFor } from '../clients'
-import { checkPutOptions, encodePayload, MARKER, sendOptions } from '../encode'
+import { checkPutOptions, decodeBody, encodePayload, MARKER, sendOptions } from '../encode'
 import { checkedArn, checkRefName, explainAwsError } from '../resources'
 
 export function s3Client(ctx: AdapterContext): S3Client {
@@ -133,9 +140,89 @@ export const s3Adapter: SourceAdapter & LookupAdapter = {
     }
   },
 
-  async lookup() {
-    throw new DyeConfigError('S3 lookups arrive in M2 step 4.')
+  /**
+   * Polls for the object (spec §9.5): `HeadObject`, or `GetObject` when `match` needs the content.
+   * A 404 means "not yet". A 403 fails straight away: without `s3:ListBucket`, S3 answers 403 for
+   * missing objects too, so "not there yet" and "denied" can't be told apart.
+   */
+  async lookup(ctx, target, query) {
+    if (typeof query.key !== 'string' || query.key === '') {
+      throw new DyeConfigError('An S3 checkpoint needs a key: a string, or ({ dye }) => string.')
+    }
+    const key = query.key
+    const location = `s3://${target.name}/${key}`
+    const object = { Bucket: target.target, Key: key }
+    let found: ObjectFound
+    let body: unknown
+    try {
+      if (query.withBody) {
+        const out = await s3Client(ctx).send(new GetObjectCommand(object), sendOptions(ctx))
+        const decoded = decodeBody(
+          (await out.Body?.transformToByteArray()) ?? new Uint8Array(),
+          query.decode,
+        )
+        if ('problem' in decoded)
+          return { found: false, state: `${location} exists, but ${decoded.problem}` }
+        found = out
+        body = decoded.body
+      } else {
+        found = await s3Client(ctx).send(new HeadObjectCommand(object), sendOptions(ctx))
+      }
+    } catch (error) {
+      const err = error as { name?: string; $metadata?: { httpStatusCode?: number } }
+      const status = err.$metadata?.httpStatusCode
+      if (err.name === 'NotFound' || err.name === 'NoSuchKey' || status === 404) {
+        return { found: false, state: `no object at ${location}` }
+      }
+      if (status === 403) {
+        throw new DyeConfigError(`S3 answered 403 Forbidden for ${location}.`, {
+          hint: 'Without s3:ListBucket, S3 answers 403 for missing objects, so dye-test can\'t tell "not there yet" from "denied". Give the role running the tests s3:GetObject and s3:ListBucket (spec §16.1).',
+          cause: error,
+        })
+      }
+      throw explainAwsError(error, {
+        action: query.withBody ? 's3:GetObject' : 's3:GetObject (HeadObject)',
+        resource: location,
+      })
+    }
+    const {
+      Body: _body,
+      $metadata: _metadata,
+      ...raw
+    } = found as ObjectFound & {
+      Body?: unknown
+      $metadata?: unknown
+    }
+    return {
+      found: true,
+      observation: {
+        body,
+        attributes: { ...found.Metadata },
+        meta: {
+          bucket: target.name,
+          key,
+          ...(found.ETag ? { etag: found.ETag } : {}),
+          ...(found.VersionId ? { versionId: found.VersionId } : {}),
+          ...(found.ContentType ? { contentType: found.ContentType } : {}),
+          ...(found.ContentLength !== undefined ? { size: found.ContentLength } : {}),
+        },
+        ...(found.LastModified
+          ? { at: wholeSecond(found.LastModified.getTime(), 's3 LastModified') }
+          : {}),
+        raw,
+      },
+    }
   },
+}
+
+/** What HeadObject and GetObject both return about an object. */
+interface ObjectFound {
+  ETag?: string | undefined
+  VersionId?: string | undefined
+  ContentType?: string | undefined
+  ContentLength?: number | undefined
+  LastModified?: Date | undefined
+  Metadata?: Record<string, string> | undefined
 }
 
 /** An S3 bucket as a checkpoint: polled for an object (spec §9.5). */

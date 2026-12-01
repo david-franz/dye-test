@@ -4,7 +4,7 @@ import {
   DescribeTableCommand,
   DynamoDBClient,
 } from '@aws-sdk/client-dynamodb'
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
 import {
   type AdapterContext,
   type CheckpointOptions,
@@ -16,9 +16,12 @@ import {
   type Resolved,
   type SourceAdapter,
   type SourceRef,
+  wholeSecond,
 } from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError, DyeGuardError } from '../../core/errors'
+import { getPath } from '../../core/match/path'
+import type { Timestamp } from '../../core/trace/trace'
 import { clientFor } from '../clients'
 import { checkPutOptions, sendOptions } from '../encode'
 import { checkedArn, checkRefName, explainAwsError } from '../resources'
@@ -210,9 +213,77 @@ export const dynamodbAdapter: SourceAdapter & LookupAdapter = {
     }
   },
 
-  async lookup() {
-    throw new DyeConfigError('DynamoDB lookups arrive in M2 step 4.')
+  /** Polls for the item with a consistent read (spec §9.5). The item becomes `body`. */
+  async lookup(ctx, target, query) {
+    const key = query.key
+    if (typeof key !== 'object' || key === null || Array.isArray(key)) {
+      throw new DyeConfigError(
+        'A DynamoDB checkpoint needs a key object, e.g. ({ dye }) => ({ orderId: dye }).',
+      )
+    }
+    let item: Record<string, unknown> | undefined
+    try {
+      const out = await documentClient(ctx).send(
+        new GetCommand({
+          TableName: target.target,
+          Key: key as Record<string, unknown>,
+          ConsistentRead: true,
+        }),
+        sendOptions(ctx),
+      )
+      item = out.Item
+    } catch (error) {
+      throw explainAwsError(error, { action: 'dynamodb:GetItem', resource: `Table ${target.name}` })
+    }
+    if (!item) {
+      return { found: false, state: `no item with key ${JSON.stringify(key)} in ${target.name}` }
+    }
+    const at = query.timestampFrom ? timeFromItem(item, query.timestampFrom) : undefined
+    return {
+      found: true,
+      observation: {
+        body: item,
+        attributes: {},
+        meta: {
+          table: target.name,
+          key,
+          ...(query.timestampFrom && !at ? { timestampFrom: 'missing, or not a time' } : {}),
+        },
+        ...(at ? { at } : {}),
+        raw: item,
+      },
+    }
   },
+}
+
+/**
+ * The time an item attribute holds (`timestampFrom`, spec §7.4): epoch seconds or milliseconds, or
+ * an ISO 8601 string. It's the writing service's clock, not this machine's, so it counts as remote.
+ */
+export function timeFromItem(item: Record<string, unknown>, path: string): Timestamp | undefined {
+  const where = path.startsWith('$') ? path : `$.${path}`
+  const value = getPath(item, where)
+  const source = `item ${where}`
+  const numeric =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && /^\d+(\.\d+)?$/.test(value)
+        ? Number(value)
+        : undefined
+  if (numeric !== undefined && Number.isFinite(numeric)) {
+    // Epoch milliseconds are 13 digits until the year 2286; seconds are 10.
+    if (numeric >= 1e12) return { ms: Math.round(numeric), clock: 'aws', precisionMs: 1, source }
+    if (Number.isInteger(numeric)) return wholeSecond(numeric * 1000, source)
+    return { ms: Math.round(numeric * 1000), clock: 'aws', precisionMs: 1, source }
+  }
+  if (typeof value === 'string') {
+    const ms = Date.parse(value)
+    if (Number.isNaN(ms)) return undefined
+    return /\.\d/.test(value)
+      ? { ms, clock: 'aws', precisionMs: 1, source }
+      : wholeSecond(ms, source)
+  }
+  return undefined
 }
 
 /** A DynamoDB table as a checkpoint: polled for an item (spec §9.5). */

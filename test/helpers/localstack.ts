@@ -101,10 +101,22 @@ export function localstackResources(label: string) {
       return { name: full, arn: TopicArn }
     },
 
-    /** Subscribes a queue to a topic with the SNS envelope (raw delivery off), like a tap. */
-    async subscribe(topicArn: string, queue: Queue): Promise<void> {
+    /**
+     * Subscribes a queue to a topic. By default the SNS envelope is kept (raw delivery off), like a
+     * tap; `raw: true` delivers the bare message, as an application's own subscription might.
+     */
+    async subscribe(
+      topicArn: string,
+      queue: Queue,
+      options: { raw?: boolean } = {},
+    ): Promise<void> {
       await plain.sns.send(
-        new SubscribeCommand({ TopicArn: topicArn, Protocol: 'sqs', Endpoint: queue.arn }),
+        new SubscribeCommand({
+          TopicArn: topicArn,
+          Protocol: 'sqs',
+          Endpoint: queue.arn,
+          ...(options.raw ? { Attributes: { RawMessageDelivery: 'true' } } : {}),
+        }),
       )
     },
 

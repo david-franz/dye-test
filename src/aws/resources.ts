@@ -57,6 +57,12 @@ export function explainAwsError(
       cause: error,
     })
   }
+  // For example a DynamoDB key with the wrong attributes: retrying won't help.
+  if (/ValidationException|InvalidParameter/i.test(name)) {
+    return new DyeConfigError(`${what.action} on ${what.resource} was rejected${detail}`, {
+      cause: error,
+    })
+  }
   return error
 }
 

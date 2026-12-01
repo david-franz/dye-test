@@ -1,4 +1,5 @@
-import type { AdapterContext, PutOptions } from '../core/adapters'
+import { gunzipSync } from 'node:zlib'
+import type { AdapterContext, Decode, PutOptions } from '../core/adapters'
 import { DyeConfigError } from '../core/errors'
 
 /** The marker's name: an SQS/SNS message attribute and S3 object metadata (spec §7.3). */
@@ -100,6 +101,51 @@ export function checkPutOptions(
     const takes = allowed.length > 0 ? `they take ${allowed.join(', ')}` : 'they take no options'
     throw new DyeConfigError(`${service} puts don't take ${extra.join(', ')}: ${takes}.`)
   }
+}
+
+/**
+ * Turns fetched content into `Observation.body` (spec §7.4). `auto` gives JSON when it parses,
+ * otherwise text. Content that can't be decoded as asked is reported, not thrown, so a lookup can
+ * keep polling and say what it saw.
+ */
+export function decodeBody(
+  bytes: Uint8Array,
+  decode: Decode = 'auto',
+): { body: unknown } | { problem: string } {
+  const text = () => new TextDecoder().decode(bytes)
+  try {
+    if (typeof decode === 'function') return { body: decode(bytes) }
+    switch (decode) {
+      case 'text':
+        return { body: text() }
+      case 'base64':
+        return { body: Buffer.from(bytes).toString('base64') }
+      case 'json':
+        return parseJson(text(), 'JSON')
+      case 'gzip-json':
+        return parseJson(new TextDecoder().decode(gunzipSync(bytes)), 'gzipped JSON')
+      default: {
+        const parsed = parseJson(text(), 'JSON')
+        return 'body' in parsed ? parsed : { body: text() }
+      }
+    }
+  } catch (error) {
+    return {
+      problem: `its content couldn't be decoded (${decodeName(decode)}): ${(error as Error).message}`,
+    }
+  }
+}
+
+function parseJson(text: string, what: string): { body: unknown } | { problem: string } {
+  try {
+    return { body: JSON.parse(text) }
+  } catch {
+    return { problem: `its content isn't ${what}` }
+  }
+}
+
+function decodeName(decode: Decode): string {
+  return typeof decode === 'function' ? 'custom decode' : decode
 }
 
 /** SDK send options for the run's signal, while the test body runs. */

@@ -27,6 +27,10 @@ async function typeChecks(adhoc: Run): Promise<void> {
     await run.put('reservations', 'x', { attributes: { kind: 'order' } })
     await run.reach('stored')
     await run.reach('receipt', { within: '10s' })
+    await run.reach('stored', { match: (o) => o.meta.table === 'orders' })
+    await run.reach('stored', { match: { body: { status: 'STORED' } } })
+    // @ts-expect-error a function matcher gets a typed observation
+    await run.reach('stored', { match: (o) => o.nope === 1 })
     // @ts-expect-error a misspelt source
     await run.put('orderIn', {})
     // @ts-expect-error a checkpoint isn't a source

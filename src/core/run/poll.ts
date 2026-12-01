@@ -13,6 +13,8 @@ export interface PollOptions {
   backoff: Backoff
   clock: Clock
   signal?: AbortSignal | undefined
+  /** Errors that end polling at once instead of being retried, such as a permissions error. */
+  fatal?: ((error: unknown) => boolean) | undefined
 }
 
 export interface PollSuccess<T> {
@@ -64,6 +66,7 @@ export async function poll<T>(
       }
     }
     if (outcome.kind === 'deadline') throw new PollTimeout(n, lastError, true)
+    if (options.fatal?.(outcome.error)) throw outcome.error
     lastError = outcome.error
     previousStart = started
 

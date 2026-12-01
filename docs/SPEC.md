@@ -551,7 +551,7 @@ Key and name functions receive `{ dye, dyes, vars, environment }`.
 | `kinesis.stream(name)` | `PutRecord` | `partitionKey` (default: primary dye), `explicitHashKey`, `readback` (default true) | none (records can't be deleted) | `ApproximateArrivalTimestamp` read back from the record, else local |
 | `sqs.queue(name)` | `SendMessage` | `attributes`, `delay`, FIFO: `groupId` (default: dye), `dedupId` (default: random) | none (the application consumes it) | local |
 | `sns.topic(name)` | `Publish` | `attributes`, `subject`, FIFO: `groupId`, `dedupId` | none | local |
-| `s3.bucket(name)` | `PutObject` | `key` (required), `contentType`, `metadata` | `DeleteObject` with the returned `VersionId` | local |
+| `s3.bucket(name)` | `PutObject` | `key` (required, unless the bucket has one: `s3.bucket(name, { key })`), `contentType`, `metadata` | `DeleteObject` with the returned `VersionId` | local |
 | `dynamodb.table(name)` | `PutItem` (document client) | none | `DeleteItem` by the item's key (key schema from a cached `DescribeTable`) | local |
 
 How payloads are encoded:
@@ -618,6 +618,7 @@ interface Observation {
 - **Tap window:** for taps, it considers everything the tap buffered from 5 s before run start, not only what arrives after `reach` is called.
 - **Correlated but not matching:** messages that match the dye but fail `match` don't fail the step. `reach` keeps waiting (it may be a different event type) and reports them as near misses if it times out.
 - **Timeout:** throws a `DyeTimeoutError` with near misses (§9.6).
+- **Lookups** find one item or object by its key, so `count` (other than 1), `correlate` and `equals` are a `DyeConfigError` there. An item or object that exists but fails `match` counts as "not yet", and the last mismatch is reported on timeout. A configuration or permissions error ends the step at once rather than being retried.
 - **SNS taps must be live before the run does anything that could produce the message.**
   - Flow and scenario taps are opened, and waited on, before fixtures are created (§7.2).
   - Ad-hoc checkpoints need `await run.tap(...)` before the fixture or put that triggers them.
@@ -1016,8 +1017,9 @@ A Kinesis tap needs no AWS resources: it is a set of shard readers inside the ta
 - **Polling:** the interval starts at 250 ms and grows by ×1.5 up to 2 s.
 - **DynamoDB:** `GetItem` with `ConsistentRead`. The observation's `body` is the item.
 - **S3:**
-  - `HeadObject`, plus `GetObject` only when `match` refers to `body`.
+  - `HeadObject`, or `GetObject` instead when `match` needs the content: a function, or a pattern that mentions `body`. Content that can't be decoded as asked counts as "not yet", and is reported as the last state.
   - A 404 means "not yet".
+  - A 403 fails straight away. Without `s3:ListBucket`, S3 answers 403 for missing objects too, so "not there yet" and "denied" can't be told apart; the error says to grant it.
   - dye-test never configures bucket notifications. Changing them replaces the bucket's whole notification configuration and conflicts with infrastructure-as-code.
 - **Diagnostics:** the last state seen is kept, for example "item exists, `body.status` was PENDING, expected STORED".
 
@@ -1051,8 +1053,8 @@ Each step adds a trace entry: `{ id, kind, label, status, startedAt, endedAt, at
 | Other puts | local clock, midpoint of the request | ± half the request time |
 | SNS tap | envelope `Timestamp` | 1 ms |
 | Kinesis tap | `ApproximateArrivalTimestamp` | 1 ms |
-| S3 lookup | `LastModified` | 1 s |
-| DynamoDB lookup | observation time, or `timestampFrom` | ± poll interval |
+| S3 lookup | `LastModified`: whole seconds, truncated, so recorded as the middle of that second | ± 500 ms |
+| DynamoDB lookup | observation time, or `timestampFrom` (epoch seconds or milliseconds, or ISO 8601; whole seconds as for S3) | ± poll interval |
 | HTTP / `eventually` | observation time | ± interval |
 
 - **Deltas:** each entry is shown relative to the run's first put and to its upstream: `after`, or by default the previous step. Flows can declare `after` to describe fan-out correctly.
@@ -1341,7 +1343,7 @@ The services themselves don't change. What the environment needs:
 | Kinesis taps | `kinesis:DescribeStreamSummary`, `ListShards`, `GetShardIterator`, `GetRecords` | the streams you observe |
 | Sources | `kinesis:PutRecord`, `sqs:SendMessage`, `sns:Publish`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
 | Auto-cleanup | `s3:DeleteObject`, `s3:DeleteObjectVersion`, `dynamodb:DeleteItem` | the same sources |
-| Lookups | `s3:GetObject` (also covers `HeadObject`), `dynamodb:GetItem` | the checkpoints |
+| Lookups | `s3:GetObject` (also covers `HeadObject`), `s3:ListBucket` (so a missing object is a 404, not a 403), `dynamodb:GetItem` | the checkpoints |
 | Signed HTTP | `execute-api:Invoke` | the APIs |
 | KMS-encrypted resources | `kms:GenerateDataKey` (writes), `kms:Decrypt` (reads) | the keys |
 | S3 ledger (optional) | `s3:GetObject`, `PutObject`, `DeleteObject`, `ListBucket` | the ledger bucket |

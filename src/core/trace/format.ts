@@ -68,7 +68,9 @@ export function formatRun(summary: RunSummary, options: { color?: boolean } = {}
     if (entry.status === 'ok' && entry.at) {
       const relative = entry.at.ms - reference.ms
       const approx = entry.at.clock !== reference.clock ? '~' : ''
-      const parts = [`${approx}+${formatDuration(relative)}`.padEnd(8)]
+      // formatDuration already gives negative offsets their sign: -638ms, not +-638ms.
+      const sign = relative < 0 ? '' : '+'
+      const parts = [`${approx}${sign}${formatDuration(relative)}`.padEnd(8)]
       const delta = deltaText(entry, summary.entries)
       if (delta) parts.push(c.dim(delta))
       if (entry.at.precisionMs >= PRECISION_SHOWN_FROM_MS) {

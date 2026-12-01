@@ -99,6 +99,14 @@ describe('formatRun', () => {
     )
   })
 
+  it('shows times before the first entry with a minus sign', () => {
+    const { trace, local } = scenario()
+    trace.succeed(trace.begin('reach', 'early', 's3 receipts'), local(-300))
+    const text = formatRun(summary({ entries: trace.entries }))
+    expect(text).toContain('early     s3 receipts                -300ms')
+    expect(text).not.toContain('+-')
+  })
+
   it('only colours when asked', () => {
     const plain = formatRun(summary({}))
     const coloured = formatRun(summary({}), { color: true })

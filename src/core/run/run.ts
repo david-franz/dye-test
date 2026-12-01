@@ -6,7 +6,9 @@ import type {
   CheckpointRef,
   KeyContext,
   KeyValue,
+  LookupQuery,
   Observation,
+  ObservationMatcher,
   PutOptions,
   PutResult,
   ReachOptions,
@@ -22,11 +24,13 @@ import {
   appendToMessage,
   DyeCleanupError,
   DyeConfigError,
+  DyeError,
   DyeTimeoutError,
   errorSummary,
 } from '../errors'
 import type { CheckpointMap, Flow, NoRefs, SourceMap } from '../flow'
 import { createLogger, type Logger } from '../log'
+import { describeMismatches, findMismatches } from '../match/matcher'
 import type { EnvInfo, Vars } from '../ports'
 import { type Clock, systemClock } from '../time/clock'
 import { type Duration, formatDuration, parseDuration } from '../time/duration'
@@ -359,10 +363,110 @@ class RunContext implements Run {
 
   async reach(
     checkpoint: string | CheckpointRef,
-    _options: ReachOptions = {},
+    options: ReachOptions = {},
   ): Promise<Observation> {
-    this.#lookupCheckpoint(checkpoint)
-    throw new DyeConfigError('run.reach arrives in M2 step 4.')
+    const { ref, name } = this.#lookupCheckpoint(checkpoint)
+    const spec = ref.checkpoint
+    const raw = this.#nameOf(ref)
+    const id = options.id ?? name ?? shortName(raw)
+    const after = spec.options.after
+    const entry = this.trace.begin(
+      'reach',
+      id,
+      `${ref.service} ${shortName(raw)}`,
+      after ? { after } : {},
+    )
+    const withinMs =
+      options.within !== undefined ? parseDuration(options.within, 'within') : this.#withinMs
+    let lastState: string | undefined
+
+    try {
+      if (spec.kind === 'tap') {
+        throw new DyeConfigError(
+          `run.reach on ${ref.service} checkpoints needs taps, which arrive in M3. DynamoDB and S3 checkpoints work now.`,
+        )
+      }
+      checkLookupOptions(options)
+      const target = await this.#resolve(ref, raw)
+      entry.label = `${ref.service} ${target.name}`
+      const key = options.key ?? this.#evaluateKey(spec.key)
+      const match = options.match ?? spec.options.match
+      const query: LookupQuery = {
+        key,
+        withBody: typeof match === 'function' || (isRecord(match) && 'body' in match),
+        ...(spec.options.decode !== undefined ? { decode: spec.options.decode } : {}),
+        ...(spec.options.timestampFrom !== undefined
+          ? { timestampFrom: spec.options.timestampFrom }
+          : {}),
+      }
+
+      const success = await poll(
+        async () => {
+          const result = await spec.adapter.lookup(this.#adapterContext('body'), target, query)
+          if (!result.found) {
+            lastState = result.state ?? 'not found'
+            throw new NotYet(lastState)
+          }
+          const { at, ...seen } = result.observation
+          const observation: Observation = {
+            checkpoint: id,
+            ...seen,
+            // Replaced below with the poll's precision when the adapter has no time of its own.
+            at: at ?? { ms: this.#clock.now(), clock: 'local', precisionMs: 0, source: 'observed' },
+            observedAt: this.#clock.now(),
+            duplicates: 0,
+          }
+          const problem = mismatch(match, observation)
+          if (problem) {
+            lastState = `found, but ${problem}`
+            throw new NotYet(lastState)
+          }
+          return { observation, ownTime: at !== undefined }
+        },
+        {
+          withinMs,
+          intervalMs:
+            options.interval !== undefined
+              ? parseDuration(options.interval, 'interval')
+              : undefined,
+          backoff: DEFAULTS.lookupBackoff,
+          clock: this.#clock,
+          signal: this.signal,
+          // Not-yet is the normal case; a permissions or configuration error won't fix itself.
+          fatal: (error) => error instanceof DyeError,
+        },
+      )
+      const { observation, ownTime } = success.value
+      if (!ownTime) {
+        observation.at = {
+          ms: success.at,
+          clock: 'local',
+          precisionMs: success.precisionMs,
+          source: 'observed',
+        }
+      }
+      entry.detail.attempts = success.attempts
+      this.trace.succeed(entry, observation.at)
+      return observation
+    } catch (error) {
+      if (!(error instanceof PollTimeout)) {
+        this.trace.fail(entry, errorSummary(error, 3))
+        throw error
+      }
+      entry.detail.attempts = error.attempts
+      const lines = [
+        `not reached within ${formatDuration(withinMs)} (${error.attempts} ${error.attempts === 1 ? 'try' : 'tries'})`,
+      ]
+      if (error.stillRunning) lines.push('the last try was still running at the deadline')
+      if (lastState !== undefined) lines.push(`last state: ${lastState}`)
+      if (error.lastError !== undefined && !(error.lastError instanceof NotYet)) {
+        lines.push(`last error: ${errorSummary(error.lastError, 4)}`)
+      }
+      this.trace.fail(entry, lines.join('\n'), 'timeout')
+      throw new DyeTimeoutError(`reach "${id}" ${lines.join('\n')}`, {
+        cause: error.lastError,
+      })
+    }
   }
 
   #lookupSource(source: string | SourceRef): { ref: SourceRef; name?: string } {
@@ -542,6 +646,40 @@ class RunContext implements Run {
   onCleanup(fn: (ctx: FixtureContext) => unknown, label = 'cleanup'): void {
     this.cleanup.add(() => fn(this.context()), label)
   }
+}
+
+/** A lookup that found nothing yet, or something that doesn't match yet. Polling continues. */
+class NotYet extends Error {}
+
+/** Options that only make sense for taps (spec §7.5). */
+function checkLookupOptions(options: ReachOptions): void {
+  if (options.count !== undefined && options.count !== 1) {
+    throw new DyeConfigError('count is for taps: a lookup finds one item or object by its key.')
+  }
+  if (options.correlate !== undefined || options.equals !== undefined) {
+    throw new DyeConfigError(
+      'correlate and equals are for taps: a lookup finds its item or object by key. Use key, or match on what it finds.',
+    )
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Why an observation fails `match`, or undefined if it matches. */
+function mismatch(
+  match: ObservationMatcher | undefined,
+  observation: Observation,
+): string | undefined {
+  if (match === undefined) return undefined
+  if (typeof match === 'function') {
+    return (match as (o: Observation) => boolean)(observation) ? undefined : 'match returned false'
+  }
+  const mismatches = findMismatches(match, observation)
+  return mismatches.length > 0
+    ? describeMismatches(mismatches, 3).replaceAll('\n', '; ')
+    : undefined
 }
 
 /** `arn:aws:kinesis:…:stream/orders-in` → `orders-in`; plain names stay as they are. */
