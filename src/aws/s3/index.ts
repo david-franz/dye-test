@@ -1,4 +1,4 @@
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import {
   type AdapterContext,
   type CheckpointOptions,
@@ -11,13 +11,23 @@ import {
   type SourceRef,
 } from '../../core/adapters'
 import { isArn } from '../../core/arn'
-import { DyeConfigError } from '../../core/errors'
+import { DyeConfigError, DyeGuardError } from '../../core/errors'
 import { clientFor } from '../clients'
 import { checkPutOptions, encodePayload, MARKER, sendOptions } from '../encode'
 import { checkedArn, checkRefName, explainAwsError } from '../resources'
 
 export function s3Client(ctx: AdapterContext): S3Client {
   return clientFor(ctx, 's3', (config) => new S3Client(config))
+}
+
+/** A conditional write lost: the object exists (412), or another write to it is in flight (409). */
+function alreadyExists(error: unknown): boolean {
+  const err = error as { name?: string; $metadata?: { httpStatusCode?: number } }
+  return (
+    err?.name === 'PreconditionFailed' ||
+    err?.name === 'ConditionalRequestConflict' ||
+    err?.$metadata?.httpStatusCode === 412
+  )
 }
 
 export const s3Adapter: SourceAdapter & LookupAdapter = {
@@ -64,10 +74,18 @@ export const s3Adapter: SourceAdapter & LookupAdapter = {
           Body: bytes,
           ContentType: options.contentType ?? contentType,
           Metadata: { ...options.metadata, ...(marker ? { [MARKER]: marker } : {}) },
+          // Never replace an object dye-test didn't write (spec §7.3): cleanup would then delete it.
+          IfNoneMatch: '*',
         }),
         sendOptions(ctx),
       )
     } catch (error) {
+      if (alreadyExists(error)) {
+        throw new DyeGuardError(
+          `s3://${target.name}/${key} already exists, and dye-test doesn't overwrite data it didn't write.`,
+          { hint: 'Put a dye in the key, e.g. incoming/<dye>.json.', cause: error },
+        )
+      }
       throw explainAwsError(error, {
         action: 's3:PutObject',
         resource: `s3://${target.name}/${key}`,
@@ -80,6 +98,38 @@ export const s3Adapter: SourceAdapter & LookupAdapter = {
         ...(out.ETag ? { etag: out.ETag } : {}),
         ...(out.VersionId ? { versionId: out.VersionId } : {}),
       },
+      // The exact version written, so cleanup removes it and leaves no delete marker (R6).
+      cleanup: {
+        service: 's3',
+        command: 'DeleteObject',
+        input: {
+          Bucket: target.target,
+          Key: key,
+          ...(out.VersionId ? { VersionId: out.VersionId } : {}),
+        },
+      },
+    }
+  },
+
+  async cleanup(ctx, descriptor) {
+    const input = descriptor.input as { Bucket: string; Key: string; VersionId?: string }
+    if (descriptor.command !== 'DeleteObject' || !input?.Bucket || !input.Key) {
+      throw new DyeConfigError(`The S3 adapter can't run ${descriptor.command}.`)
+    }
+    try {
+      await s3Client(ctx).send(
+        new DeleteObjectCommand({
+          Bucket: input.Bucket,
+          Key: input.Key,
+          ...(input.VersionId ? { VersionId: input.VersionId } : {}),
+        }),
+        sendOptions(ctx),
+      )
+    } catch (error) {
+      throw explainAwsError(error, {
+        action: input.VersionId ? 's3:DeleteObjectVersion' : 's3:DeleteObject',
+        resource: `s3://${input.Bucket}/${input.Key}`,
+      })
     }
   },
 

@@ -10,9 +10,10 @@ import {
   type RefName,
   type SourceAdapter,
 } from '../../../src/core/adapters'
-import { readLedgers } from '../../../src/core/cleanup/ledger'
+import { readLedgers, replayLedger } from '../../../src/core/cleanup/ledger'
 import { DyeConfigError, DyeGuardError } from '../../../src/core/errors'
 import { defineFlow } from '../../../src/core/flow'
+import { createLogger } from '../../../src/core/log'
 import { executeRun, type RunInit } from '../../../src/core/run/run'
 import { makeTempDir, type TempDir } from '../../helpers/temp'
 
@@ -287,6 +288,39 @@ describe('run.put', () => {
         ),
       ),
     ).rejects.toThrow('A fake name resolved to "".')
+  })
+})
+
+describe('after a crash', () => {
+  // A zero cleanup budget skips every cleanup, leaving the ledger as a dead process would.
+  const crashed = () => init({ cleanupTimeout: 0, log: createLogger('silent') })
+
+  it('the ledger keeps what puts wrote, and replay deletes it', async () => {
+    const { adapter, calls } = fakeSource()
+    await executeRun(crashed(), (run) => run.put(ref(adapter, 'uploads'), 'x'))
+    expect(calls.cleanup).toEqual([])
+
+    const [ledger] = await readLedgers(join(dir.path, 'ledger'))
+    expect(ledger?.pending.map((e) => [e.kind, e.name])).toEqual([['aws', 'fake.Delete']])
+    const replayed: unknown[] = []
+    const results = await replayLedger(ledger as NonNullable<typeof ledger>, {
+      aws: async (descriptor) => {
+        replayed.push(descriptor)
+      },
+    })
+    expect(results.map((r) => r.status)).toEqual(['ok'])
+    expect(replayed).toEqual([{ service: 'fake', command: 'Delete', input: { id: 1 } }])
+    expect(await readdir(join(dir.path, 'ledger'))).toEqual([])
+  })
+
+  it('reports aws entries it has no AWS session for', async () => {
+    const { adapter } = fakeSource()
+    await executeRun(crashed(), (run) => run.put(ref(adapter, 'uploads'), 'x'))
+    const [ledger] = await readLedgers(join(dir.path, 'ledger'))
+    const results = await replayLedger(ledger as NonNullable<typeof ledger>, {})
+    expect(results).toEqual([
+      expect.objectContaining({ status: 'unknown', error: 'no AWS session to replay it with' }),
+    ])
   })
 })
 

@@ -162,42 +162,39 @@ describe('Kinesis', () => {
 describe('S3', () => {
   it("puts the object at the bucket's key, with the marker metadata", async () => {
     const uploads = s3.bucket(bucket, { key: ({ dye }) => `incoming/${dye}.json` })
-    const { value } = await dye.run(async (run) => {
+    // Read back inside the run: cleanup deletes the object when the run ends.
+    await dye.run(async (run) => {
       await run.put(uploads, { orderId: run.dye })
-      return { id: run.id, dye: run.dye }
+      const object = await plain.s3.send(
+        new GetObjectCommand({ Bucket: bucket, Key: `incoming/${run.dye}.json` }),
+      )
+      expect(JSON.parse((await object.Body?.transformToString()) ?? '')).toEqual({
+        orderId: run.dye,
+      })
+      expect(object.ContentType).toBe('application/json')
+      expect(object.Metadata?.['dye-test-run']).toBe(run.id)
     })
-    const object = await plain.s3.send(
-      new GetObjectCommand({ Bucket: bucket, Key: `incoming/${value.dye}.json` }),
-    )
-    expect(JSON.parse((await object.Body?.transformToString()) ?? '')).toEqual({
-      orderId: value.dye,
-    })
-    expect(object.ContentType).toBe('application/json')
-    expect(object.Metadata?.['dye-test-run']).toBe(value.id)
   })
 })
 
 describe('DynamoDB', () => {
+  // Read back inside the run: cleanup deletes the item when the run ends.
+  const itemOf = async (id: string) =>
+    (await plain.dynamodb.send(new GetItemCommand({ TableName: table, Key: { id: { S: id } } })))
+      .Item
+
   it('puts the item', async () => {
-    const { value: id } = await dye.run(async (run) => {
+    await dye.run(async (run) => {
       await run.put(dynamodb.table(table), { id: run.dye, qty: 2, note: undefined })
-      return run.dye
+      expect(await itemOf(run.dye)).toEqual({ id: { S: run.dye }, qty: { N: '2' } })
     })
-    const { Item } = await plain.dynamodb.send(
-      new GetItemCommand({ TableName: table, Key: { id: { S: id } } }),
-    )
-    expect(Item).toEqual({ id: { S: id }, qty: { N: '2' } })
   })
 
   it('accepts a table ARN', async () => {
     const arn = `arn:aws:dynamodb:${REGION}:000000000000:table/${table}`
-    const { value: id } = await dye.run(async (run) => {
+    await dye.run(async (run) => {
       await run.put(dynamodb.table(arn), { id: run.dye })
-      return run.dye
+      expect((await itemOf(run.dye))?.id?.S).toBe(run.dye)
     })
-    const { Item } = await plain.dynamodb.send(
-      new GetItemCommand({ TableName: table, Key: { id: { S: id } } }),
-    )
-    expect(Item?.id?.S).toBe(id)
   })
 })

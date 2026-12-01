@@ -2,6 +2,7 @@
 // imports AWS. A ref (what `kinesis.stream(...)` returns) carries its adapter, so `dye-test` only
 // loads the service clients when a test imports `dye-test/aws`.
 
+import { assertArnAllowed } from './arn'
 import type { Json } from './cleanup/fixture'
 import type { Logger } from './log'
 import type { Matcher } from './match/matcher'
@@ -280,4 +281,28 @@ export interface AdapterSession {
   allowedAccounts: readonly string[]
   /** Resolutions by `<service>|<name>`, so runs share them. */
   resolved: Map<string, Promise<Resolved>>
+}
+
+/** Builds the context adapters get, for a run or for sweep's replay of a dead run's cleanups. */
+export function createAdapterContext(input: {
+  environment: EnvInfo
+  vars: Vars
+  awsConfig: Readonly<Record<string, unknown>>
+  session: AdapterSession
+  log: Logger
+  clock: Clock
+  signal?: AbortSignal | undefined
+}): AdapterContext {
+  const { session } = input
+  return {
+    environment: input.environment,
+    vars: input.vars,
+    awsConfig: input.awsConfig,
+    account: session.account,
+    partition: session.partition,
+    guard: { assertArn: (arn) => assertArnAllowed(arn, session.allowedAccounts) },
+    log: input.log,
+    clock: input.clock,
+    ...(input.signal ? { signal: input.signal } : {}),
+  }
 }

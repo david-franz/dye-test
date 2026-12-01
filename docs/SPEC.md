@@ -565,6 +565,12 @@ How payloads are encoded:
 
 Auto-cleanups run at teardown and are also written to the ledger (§11). `cleanup: false` skips them.
 
+**Never overwrite.** S3 and DynamoDB puts are conditional, so dye-test never replaces data it didn't write, which its cleanup would then delete (R6):
+
+- **S3:** `PutObject` with `IfNoneMatch: '*'`. The cleanup deletes the exact `VersionId` written, so a versioned bucket keeps no version or delete marker from the test.
+- **DynamoDB:** `PutItem` with `attribute_not_exists(<partition key>)`. The key schema comes from `DescribeTable`, once per session. The cleanup deletes by the item's full key, which the ledger stores in AttributeValue form, with binary values in base64.
+- **If the key already exists,** the put fails with a `DyeGuardError` that suggests putting a dye in the key.
+
 **Marker.** dye-test marks injected data where it can do so without touching the payload:
 
 - the SQS/SNS message attribute `dye-test-run`;
@@ -1474,6 +1480,7 @@ Each milestone ends with its exit check passing in CI.
    - LocalStack 4.14 accepts `ExpectedBucketOwner` but doesn't enforce it: a wrong owner gets 404 rather than 403. So the owner check is only proven on real AWS (M5).
    - Kinesis readback with `AT_SEQUENCE_NUMBER` works.
    - Publishing to SNS FIFO topics works.
+   - S3 conditional writes (`IfNoneMatch: '*'`) are refused for an existing key, as on AWS.
    - DynamoDB accepts a table ARN as `TableName`.
 4. **Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.

@@ -13,8 +13,7 @@ import type {
   Resolved,
   SourceRef,
 } from '../adapters'
-import { isCheckpointRef, isSourceRef, requestMidpoint } from '../adapters'
-import { assertArnAllowed } from '../arn'
+import { createAdapterContext, isCheckpointRef, isSourceRef, requestMidpoint } from '../adapters'
 import type { Fixture, FixtureContext, Json } from '../cleanup/fixture'
 import { LocalLedger } from '../cleanup/ledger'
 import { CleanupRegistry } from '../cleanup/registry'
@@ -454,18 +453,16 @@ class RunContext implements Run {
   }
 
   #adapterContext(phase: 'body' | 'cleanup'): AdapterContext {
-    const allowed = this.#adapters.allowedAccounts
-    return {
+    return createAdapterContext({
       environment: this.environment,
       vars: this.vars,
       awsConfig: this.aws.config,
-      account: this.#adapters.account,
-      partition: this.#adapters.partition,
-      guard: { assertArn: (arn) => assertArnAllowed(arn, allowed) },
+      session: this.#adapters,
       log: this.log,
       clock: this.#clock,
-      ...(phase === 'body' && this.#phase === 'body' ? { signal: this.signal } : {}),
-    }
+      // Cleanup runs even after the run timed out, so it never gets the run's signal.
+      signal: phase === 'body' && this.#phase === 'body' ? this.signal : undefined,
+    })
   }
 
   async step<T>(label: string, fn: () => Promise<T> | T): Promise<T> {

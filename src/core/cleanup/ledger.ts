@@ -1,5 +1,6 @@
 import { appendFile, mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { CleanupDescriptor } from '../adapters'
 import { errorSummary } from '../errors'
 import type { Fixture, FixtureContext, Json } from './fixture'
 
@@ -14,7 +15,7 @@ export interface LedgerEntry {
   runId: string
   owner: string
   environment: string
-  /** `fixture` now; `aws` (M2) and `http` (M4) later. */
+  /** `fixture`: data is the fixture's data. `aws`: data is a CleanupDescriptor. `http`: M4. */
   kind: 'fixture' | 'aws' | 'http'
   name: string
   data: Json
@@ -162,39 +163,52 @@ export interface ReplayResult {
   error?: string
 }
 
+export interface ReplayOptions {
+  /** Fixture delete hooks by name, for `fixture` entries. */
+  registry?: ReadonlyMap<string, Fixture>
+  context?: FixtureContext
+  /** Runs an `aws` entry's cleanup descriptor through its adapter (src/aws/replay.ts). */
+  aws?: (descriptor: CleanupDescriptor) => Promise<void>
+}
+
 /**
- * Replays a dead run's pending cleanups: fixture deletes are looked up by name in `registry`.
- * Each success is marked done; the file is removed once nothing is left.
+ * Replays a dead run's pending cleanups: fixture deletes are looked up by name in `registry`, and
+ * `aws` entries go to the `aws` handler. Each success is marked done; the file is removed once
+ * nothing is left.
  */
 export async function replayLedger(
   ledger: LedgerFile,
-  options: { registry: ReadonlyMap<string, Fixture>; context: FixtureContext },
+  options: ReplayOptions,
 ): Promise<ReplayResult[]> {
   const results: ReplayResult[] = []
   const done: string[] = []
   // Last in, first out, like a live run.
   for (const entry of [...ledger.pending].reverse()) {
-    if (entry.kind !== 'fixture') {
-      results.push({
-        runId: ledger.runId,
-        entry,
-        status: 'unknown',
-        error: `can't replay ${entry.kind} entries yet`,
-      })
-      continue
+    const unknown = (error: string) => {
+      results.push({ runId: ledger.runId, entry, status: 'unknown', error })
     }
-    const fixture = options.registry.get(entry.name)
-    if (!fixture) {
-      results.push({
-        runId: ledger.runId,
-        entry,
-        status: 'unknown',
-        error: `no fixture named "${entry.name}" in the config's fixtures modules`,
-      })
+    let replay: (() => Promise<void>) | undefined
+    if (entry.kind === 'fixture') {
+      const fixture = options.registry?.get(entry.name)
+      const context = options.context
+      if (!fixture || !context) {
+        unknown(`no fixture named "${entry.name}" in the config's fixtures modules`)
+        continue
+      }
+      replay = async () => fixture.delete(context, entry.data)
+    } else if (entry.kind === 'aws') {
+      const aws = options.aws
+      if (!aws) {
+        unknown('no AWS session to replay it with')
+        continue
+      }
+      replay = () => aws(entry.data as unknown as CleanupDescriptor)
+    } else {
+      unknown(`can't replay ${entry.kind} entries yet`)
       continue
     }
     try {
-      await fixture.delete(options.context, entry.data)
+      await replay()
       done.push(entry.id)
       results.push({ runId: ledger.runId, entry, status: 'ok' })
     } catch (error) {

@@ -1,10 +1,11 @@
+import { DeleteItemCommand, DescribeTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import {
   GetRecordsCommand,
   GetShardIteratorCommand,
   KinesisClient,
   PutRecordCommand,
 } from '@aws-sdk/client-kinesis'
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { PublishCommand, SNSClient } from '@aws-sdk/client-sns'
 import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs'
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
@@ -13,11 +14,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { dynamodbAdapter } from '../../../src/aws/dynamodb'
 import { checkPutOptions, encodePayload, messageAttributes } from '../../../src/aws/encode'
 import { kinesisAdapter } from '../../../src/aws/kinesis'
+import { awsReplayer } from '../../../src/aws/replay'
 import { s3Adapter } from '../../../src/aws/s3'
 import { snsAdapter } from '../../../src/aws/sns'
 import { sqsAdapter } from '../../../src/aws/sqs'
 import type { AdapterContext, PutInput, PutOptions, Resolved } from '../../../src/core/adapters'
-import { DyeConfigError } from '../../../src/core/errors'
+import { DyeConfigError, DyeGuardError } from '../../../src/core/errors'
 import { createLogger } from '../../../src/core/log'
 import { FakeClock } from '../../helpers/fake-clock'
 
@@ -72,8 +74,9 @@ const sqs = mockClient(SQSClient)
 const sns = mockClient(SNSClient)
 const s3 = mockClient(S3Client)
 const documents = mockClient(DynamoDBDocumentClient)
+const tables = mockClient(DynamoDBClient)
 afterEach(() => {
-  for (const mock of [kinesis, sqs, sns, s3, documents]) mock.reset()
+  for (const mock of [kinesis, sqs, sns, s3, documents, tables]) mock.reset()
 })
 
 describe('encoding', () => {
@@ -327,6 +330,52 @@ describe('s3', () => {
     })
   })
 
+  it('never overwrites, and records the exact version for cleanup', async () => {
+    s3.on(PutObjectCommand).resolves({ VersionId: 'v1' })
+    const outcome = await s3Adapter.put(context(), bucket, input('x', { key: 'k' }))
+    expect(s3.commandCalls(PutObjectCommand)[0]?.args[0].input.IfNoneMatch).toBe('*')
+    expect(outcome.cleanup).toEqual({
+      service: 's3',
+      command: 'DeleteObject',
+      input: { Bucket: 'uploads', Key: 'k', VersionId: 'v1' },
+    })
+
+    s3.reset()
+    s3.on(PutObjectCommand).resolves({})
+    const unversioned = await s3Adapter.put(context(), bucket, input('x', { key: 'k' }))
+    expect(unversioned.cleanup?.input).toEqual({ Bucket: 'uploads', Key: 'k' })
+  })
+
+  it('refuses to replace an existing object', async () => {
+    s3.on(PutObjectCommand).rejects(
+      Object.assign(new Error('At least one of the pre-conditions you specified did not hold'), {
+        name: 'PreconditionFailed',
+        $metadata: { httpStatusCode: 412 },
+      }),
+    )
+    const error = (await s3Adapter
+      .put(context(), bucket, input('x', { key: 'k' }))
+      .catch((e: unknown) => e)) as Error
+    expect(error).toBeInstanceOf(DyeGuardError)
+    expect(error.message).toBe(
+      "s3://uploads/k already exists, and dye-test doesn't overwrite data it didn't write.\nPut a dye in the key, e.g. incoming/<dye>.json.",
+    )
+  })
+
+  it('deletes exactly the version it wrote', async () => {
+    s3.on(DeleteObjectCommand).resolves({})
+    await s3Adapter.cleanup?.(context(), {
+      service: 's3',
+      command: 'DeleteObject',
+      input: { Bucket: 'uploads', Key: 'k', VersionId: 'v1' },
+    })
+    expect(s3.commandCalls(DeleteObjectCommand)[0]?.args[0].input).toEqual({
+      Bucket: 'uploads',
+      Key: 'k',
+      VersionId: 'v1',
+    })
+  })
+
   it('needs a key', async () => {
     await expect(s3Adapter.put(context(), bucket, input('x'))).rejects.toThrow('S3 puts need a key')
   })
@@ -335,19 +384,97 @@ describe('s3', () => {
 describe('dynamodb', () => {
   const table = target('dynamodb', 'orders-dev')
 
-  it('puts the item through the document client', async () => {
+  function schema(...keys: [string, 'HASH' | 'RANGE'][]) {
+    tables.on(DescribeTableCommand).resolves({
+      Table: { KeySchema: keys.map(([AttributeName, KeyType]) => ({ AttributeName, KeyType })) },
+    })
+  }
+
+  it('puts the item only if its key is new', async () => {
+    schema(['orderId', 'HASH'])
     documents.on(PutCommand).resolves({})
     const outcome = await dynamodbAdapter.put(context(), table, input({ orderId: DYE, qty: 2 }))
     expect(documents.commandCalls(PutCommand)[0]?.args[0].input).toEqual({
       TableName: 'orders-dev',
       Item: { orderId: DYE, qty: 2 },
+      ConditionExpression: 'attribute_not_exists(#pk)',
+      ExpressionAttributeNames: { '#pk': 'orderId' },
     })
-    expect(outcome.meta).toEqual({ table: 'orders-dev' })
+    expect(outcome.meta).toEqual({ table: 'orders-dev', key: { orderId: DYE } })
+    expect(outcome.cleanup).toEqual({
+      service: 'dynamodb',
+      command: 'DeleteItem',
+      input: { TableName: 'orders-dev', Key: { orderId: { S: DYE } } },
+    })
+  })
+
+  it('describes each table once per session', async () => {
+    schema(['orderId', 'HASH'])
+    documents.on(PutCommand).resolves({})
+    const ctx = context()
+    await dynamodbAdapter.put(ctx, table, input({ orderId: 'a' }))
+    await dynamodbAdapter.put(ctx, table, input({ orderId: 'b' }))
+    expect(tables.commandCalls(DescribeTableCommand)).toHaveLength(1)
+  })
+
+  it('keeps composite, numeric and binary keys in a form that survives JSON', async () => {
+    schema(['pk', 'HASH'], ['sk', 'RANGE'])
+    documents.on(PutCommand).resolves({})
+    tables.on(DeleteItemCommand).resolves({})
+    const ctx = context()
+    const outcome = await dynamodbAdapter.put(
+      ctx,
+      table,
+      input({ pk: new Uint8Array([1, 2, 3]), sk: 7, other: 'x' }),
+    )
+    const descriptor = JSON.parse(JSON.stringify(outcome.cleanup))
+    expect(descriptor.input.Key).toEqual({ pk: { B: 'AQID' }, sk: { N: '7' } })
+    expect(outcome.meta.key).toEqual({ pk: 'base64:AQID', sk: 7 })
+
+    await dynamodbAdapter.cleanup?.(ctx, descriptor)
+    expect(tables.commandCalls(DeleteItemCommand)[0]?.args[0].input).toEqual({
+      TableName: 'orders-dev',
+      Key: { pk: { B: Buffer.from([1, 2, 3]) }, sk: { N: '7' } },
+    })
+  })
+
+  it("refuses to replace an existing item, or an item missing the table's key", async () => {
+    schema(['orderId', 'HASH'])
+    documents.on(PutCommand).rejects(
+      Object.assign(new Error('The conditional request failed'), {
+        name: 'ConditionalCheckFailedException',
+      }),
+    )
+    const error = (await dynamodbAdapter
+      .put(context(), table, input({ orderId: 'existing' }))
+      .catch((e: unknown) => e)) as Error
+    expect(error).toBeInstanceOf(DyeGuardError)
+    expect(error.message).toContain(
+      'Table orders-dev already has an item with key {"orderId":"existing"}, and dye-test doesn\'t overwrite data it didn\'t write.',
+    )
+    await expect(dynamodbAdapter.put(context(), table, input({ id: 'x' }))).rejects.toThrow(
+      "The item has no usable orderId, which is part of table orders-dev's key (orderId).",
+    )
   })
 
   it('takes items only', async () => {
     await expect(dynamodbAdapter.put(context(), table, input('x'))).rejects.toThrow(
       'DynamoDB puts take an item: an object of attributes.',
     )
+  })
+})
+
+describe('awsReplayer', () => {
+  it('runs a ledger descriptor through the adapter that wrote it', async () => {
+    s3.on(DeleteObjectCommand).resolves({})
+    const replay = awsReplayer(context())
+    await replay({ service: 's3', command: 'DeleteObject', input: { Bucket: 'b', Key: 'k' } })
+    expect(s3.commandCalls(DeleteObjectCommand)).toHaveLength(1)
+    await expect(replay({ service: 'sqs', command: 'PurgeQueue', input: {} })).rejects.toThrow(
+      "dye-test can't replay sqs PurgeQueue: no adapter cleans up sqs.",
+    )
+    await expect(
+      replay({ service: 's3', command: 'DeleteBucket', input: { Bucket: 'b' } }),
+    ).rejects.toThrow("The S3 adapter can't run DeleteBucket.")
   })
 })
