@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { CleanupDescriptor } from '../adapters'
 import { errorSummary } from '../errors'
 import type { Fixture, FixtureContext, Json } from './fixture'
+import { type HttpCleanup, isHttpCleanup } from './http'
 
 /**
  * The ledger (spec §11.2): one JSONL file per run under `.dye/ledger/`, written as each thing that
@@ -15,7 +16,7 @@ export interface LedgerEntry {
   runId: string
   owner: string
   environment: string
-  /** `fixture`: data is the fixture's data. `aws`: data is a CleanupDescriptor. `http`: M4. */
+  /** `fixture`: the fixture's data. `aws`: a CleanupDescriptor. `http`: an HttpCleanup (YAML). */
   kind: 'fixture' | 'aws' | 'http'
   name: string
   data: Json
@@ -169,6 +170,8 @@ export interface ReplayOptions {
   context?: FixtureContext
   /** Runs an `aws` entry's cleanup descriptor through its adapter (src/aws/replay.ts). */
   aws?: (descriptor: CleanupDescriptor) => Promise<void>
+  /** Sends an `http` entry's request: an inline YAML fixture's delete (spec §8.3). */
+  http?: (request: HttpCleanup) => Promise<void>
 }
 
 /**
@@ -203,6 +206,14 @@ export async function replayLedger(
         continue
       }
       replay = () => aws(entry.data as unknown as CleanupDescriptor)
+    } else if (entry.kind === 'http') {
+      const http = options.http
+      if (!http || !isHttpCleanup(entry.data)) {
+        unknown(http ? "its request isn't readable" : 'no HTTP clients to replay it with')
+        continue
+      }
+      const request = entry.data
+      replay = () => http(request)
     } else {
       unknown(`can't replay ${entry.kind} entries yet`)
       continue

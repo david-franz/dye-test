@@ -103,6 +103,26 @@ export function appendToMessage(error: unknown, text: string): Error {
   return error
 }
 
+/**
+ * Puts `text` in front of an error's message, keeping its class and properties, as
+ * {@link appendToMessage} does. YAML uses it to say which step failed.
+ */
+export function prefixMessage(error: unknown, text: string): Error {
+  if (!(error instanceof Error)) return new Error(`${text}${String(error)}`)
+  const stack = error.stack
+  const oldMessage = error.message
+  try {
+    error.message = `${text}${oldMessage}`
+    const head = `${error.name}: ${oldMessage}`
+    if (typeof stack === 'string' && stack.startsWith(head)) {
+      error.stack = `${error.name}: ${error.message}${stack.slice(head.length)}`
+    }
+  } catch {
+    // A frozen or exotic error: leave it as it is rather than lose it.
+  }
+  return error
+}
+
 /** The first `maxLines` lines of an error's message, for one-line summaries. */
 export function errorSummary(error: unknown, maxLines = 1): string {
   const message = error instanceof Error ? error.message : String(error)

@@ -1,0 +1,88 @@
+import type { CheckpointRef, Decode, SourceRef } from '../core/adapters'
+import { DyeConfigError } from '../core/errors'
+import type { ParsedTarget } from '../core/uri'
+import { dynamodb } from './dynamodb'
+import { kinesis } from './kinesis'
+import { s3 } from './s3'
+import { sns } from './sns'
+import { sqs } from './sqs'
+
+/**
+ * Refs for YAML targets (spec §8.2): `kinesis://orders-in` and the like, already interpolated, with
+ * the step's fields. The same factories TypeScript tests use, so YAML behaves the same.
+ */
+
+export function sourceFor(target: ParsedTarget): SourceRef {
+  switch (target.scheme) {
+    case 'kinesis':
+      return kinesis.stream(target.name)
+    case 'sqs':
+      return sqs.queue(target.name)
+    case 'sns':
+      return sns.topic(target.name)
+    case 's3':
+      return s3.bucket(target.name)
+    case 'dynamodb':
+      return dynamodb.table(target.name)
+  }
+}
+
+export interface CheckpointFields {
+  correlate?: string
+  filter?: 'none' | 'dye-prefix'
+  decode?: Decode
+  /** DynamoDB: the item's key. S3: the object key, when the target has none. */
+  key?: unknown
+  timestampFrom?: string
+}
+
+export function checkpointFor(target: ParsedTarget, fields: CheckpointFields): CheckpointRef {
+  const decode = fields.decode !== undefined ? { decode: fields.decode } : {}
+  switch (target.scheme) {
+    case 'kinesis':
+      return kinesis.stream(target.name, {
+        correlate: required(fields.correlate, target),
+        ...decode,
+      })
+    case 'sns':
+      return sns.topic(target.name, {
+        correlate: required(fields.correlate, target),
+        ...(fields.filter !== undefined ? { filter: fields.filter } : {}),
+        ...decode,
+      })
+    case 's3': {
+      const key = target.key ?? fields.key
+      if (typeof key !== 'string' || key === '') {
+        throw new DyeConfigError(`s3://${target.name} needs a key: s3://<bucket>/<key>, or key:.`)
+      }
+      return s3.bucket(target.name, { key, ...decode })
+    }
+    case 'dynamodb': {
+      if (fields.key === null || typeof fields.key !== 'object' || Array.isArray(fields.key)) {
+        throw new DyeConfigError(`dynamodb://${target.name} needs key, a map of the item's key.`)
+      }
+      return dynamodb.table(target.name, {
+        key: fields.key as Record<string, unknown>,
+        ...(fields.timestampFrom !== undefined ? { timestampFrom: fields.timestampFrom } : {}),
+      })
+    }
+    case 'sqs':
+      throw new DyeConfigError(
+        `sqs://${target.name} can't be a checkpoint: reading a queue would take messages from the service that consumes it (spec §1.4, R3).`,
+      )
+  }
+}
+
+/** Whether a checkpoint target is read by a tap, which must open before the run acts (spec §7.5). */
+export function isTapTarget(target: ParsedTarget): boolean {
+  return target.scheme === 'sns' || target.scheme === 'kinesis'
+}
+
+function required(correlate: string | undefined, target: ParsedTarget): string {
+  if (!correlate) {
+    throw new DyeConfigError(
+      `${target.scheme}://${target.name} needs correlate, the path to the dye, like $.body.orderId.`,
+    )
+  }
+  return correlate
+}

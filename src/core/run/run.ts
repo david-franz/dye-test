@@ -72,8 +72,11 @@ export interface Run<S extends SourceMap = NoRefs, C extends CheckpointMap = NoR
   readonly dyes: Readonly<Record<string, string>>
   /** Creates a named dye, or returns the one already created under that name. */
   uid(name: string, spec?: DyeSpec): string
-  /** Creates a fixture for this run and registers its delete for cleanup (spec §11). */
-  fixture<P, D>(fixture: Fixture<P, D>, params?: P): Promise<D>
+  /**
+   * Creates a fixture for this run and registers its delete for cleanup (spec §11). `id` names its
+   * trace entry; the default is the fixture's name.
+   */
+  fixture<P, D>(fixture: Fixture<P, D>, params?: P, options?: FixtureOptions): Promise<D>
   /**
    * Injects `payload` into a source (spec §7.3). What dye-test wrote to S3 or DynamoDB is deleted at
    * the end of the run, unless `cleanup: false`.
@@ -104,7 +107,8 @@ export interface Run<S extends SourceMap = NoRefs, C extends CheckpointMap = NoR
    */
   never(checkpoint: (keyof C & string) | CheckpointRef, options: NeverOptions): Promise<void>
   step<T>(label: string, fn: () => Promise<T> | T): Promise<T>
-  sleep(duration: Duration): Promise<void>
+  /** Waits. `id` names the trace entry (default `sleep`). */
+  sleep(duration: Duration, options?: { id?: string }): Promise<void>
   eventually<T>(
     label: string,
     fn: (attempt: number) => Promise<T> | T,
@@ -130,13 +134,67 @@ export interface Run<S extends SourceMap = NoRefs, C extends CheckpointMap = NoR
   readonly signal: AbortSignal
 }
 
+export interface FixtureOptions {
+  /** The trace id. Default: the fixture's name. */
+  id?: string
+}
+
 /** An API client's settings, before the run adds its marker, signal and recorder. */
 export type ApiClientSpec = Omit<HttpClientInit, 'marker' | 'signal' | 'recorder'>
 
 export interface RunReport extends RunSummary {
   runId: string
   exchanges: readonly HttpExchange[]
+  /** Things worth knowing that didn't fail the run, such as a latency `warnOver` (spec §8.5). */
+  warnings: readonly string[]
   error?: { name: string; message: string }
+}
+
+const REPORT = Symbol.for('dye-test.report')
+
+/** The report of the run that threw `error`, if `dye.run` threw it (the CLI's reporters use it). */
+export function reportOf(error: unknown): RunReport | undefined {
+  return error !== null && typeof error === 'object'
+    ? ((error as Record<symbol, unknown>)[REPORT] as RunReport | undefined)
+    : undefined
+}
+
+function attachReport(error: Error, report: RunReport): Error {
+  try {
+    Object.defineProperty(error, REPORT, { value: report, enumerable: false, configurable: true })
+  } catch {
+    // A frozen error keeps its message and trace; only the CLI's report loses detail.
+  }
+  return error
+}
+
+/**
+ * What the YAML interpreter needs from a run beyond the public API. Not exported from the package.
+ */
+export interface RunInternals {
+  /**
+   * Creates something to clean up, like `run.fixture`, but with its own ledger entry: YAML's inline
+   * fixtures record their interpolated delete request as an `http` entry (spec §8.3).
+   */
+  create<D>(spec: {
+    id: string
+    label: string
+    create: () => Promise<D>
+    ledger?: (data: D) => { kind: 'fixture' | 'http'; name: string; data: Json }
+    delete?: (data: D) => Promise<void>
+  }): Promise<D>
+  /** Adds a warning to the run's report and log. */
+  warn(message: string): void
+  /** The run's adapter context, for the account guard. */
+  adapterContext(): AdapterContext
+}
+
+const INTERNALS = Symbol.for('dye-test.run-internals')
+
+export function runInternals(run: Run<SourceMap, CheckpointMap> | Run): RunInternals {
+  const internals = (run as unknown as Record<symbol, () => RunInternals>)[INTERNALS]
+  if (!internals) throw new DyeConfigError('This run was not created by dye-test.')
+  return internals.call(run)
 }
 
 export interface RunResult<T> {
@@ -213,6 +271,7 @@ class RunContext implements Run {
   #firstActionAt: number | undefined
   #tapState: TapRunState | undefined
   #phase: 'body' | 'cleanup' = 'body'
+  readonly warnings: string[] = []
 
   constructor(init: RunInit, clock: Clock) {
     const owner = sanitizeOwner(init.owner ?? defaultOwner())
@@ -320,33 +379,74 @@ class RunContext implements Run {
     return value
   }
 
-  async fixture<P, D>(fixture: Fixture<P, D>, params?: P): Promise<D> {
-    const entry = this.trace.begin('fixture', fixture.name, `create ${fixture.name}`)
+  fixture<P, D>(fixture: Fixture<P, D>, params?: P, options: FixtureOptions = {}): Promise<D> {
+    return this.#create({
+      id: options.id ?? fixture.name,
+      label: `create ${fixture.name}`,
+      create: () =>
+        Promise.resolve(
+          fixture.create(
+            { ...this.context(), run: this, fixtures: { ...this.#fixtures } },
+            params as P,
+          ),
+        ),
+      check: (data) => assertJson(data, fixture.name),
+      ledger: (data) => ({
+        kind: 'fixture',
+        name: fixture.name,
+        data: JSON.parse(JSON.stringify(data ?? null)) as Json,
+      }),
+      delete: (data) => Promise.resolve(fixture.delete(this.context(), data)),
+    })
+  }
+
+  /** A fixture's lifecycle: trace, create, ledger, then cleanup last in first out (spec §11). */
+  async #create<D>(spec: {
+    id: string
+    label: string
+    create: () => Promise<D>
+    check?: (data: D) => void
+    ledger?: (data: D) => { kind: 'fixture' | 'http'; name: string; data: Json }
+    delete?: (data: D) => Promise<void>
+  }): Promise<D> {
+    const entry = this.trace.begin('fixture', spec.id, spec.label)
     let data: D
+    let ledger: { kind: 'fixture' | 'http'; name: string; data: Json } | undefined
     try {
       this.#markAction()
-      data = await fixture.create(
-        { ...this.context(), run: this, fixtures: { ...this.#fixtures } },
-        params as P,
-      )
-      assertJson(data, fixture.name)
+      data = await spec.create()
+      spec.check?.(data)
+      ledger = spec.ledger?.(data)
     } catch (error) {
       this.trace.fail(entry, errorSummary(error, 3))
       throw error
     }
     // Written before the test continues, so a crash from here on can still be cleaned up.
-    const ledgerId = await this.ledger?.record(
-      'fixture',
-      fixture.name,
-      JSON.parse(JSON.stringify(data ?? null)) as Json,
-    )
+    const ledgerId =
+      ledger && spec.delete
+        ? await this.ledger?.record(ledger.kind, ledger.name, ledger.data)
+        : undefined
     this.#fixtures[entry.id] = data
-    this.cleanup.add(async () => {
-      await fixture.delete(this.context(), data)
-      if (ledgerId) await this.ledger?.done(ledgerId)
-    }, `delete ${entry.id}`)
+    const remove = spec.delete
+    if (remove) {
+      this.cleanup.add(async () => {
+        await remove(data)
+        if (ledgerId) await this.ledger?.done(ledgerId)
+      }, `delete ${entry.id}`)
+    }
     this.trace.succeed(entry)
     return data
+  }
+
+  [INTERNALS](): RunInternals {
+    return {
+      create: (spec) => this.#create(spec),
+      warn: (message) => {
+        this.warnings.push(message)
+        this.log.warn(message)
+      },
+      adapterContext: () => this.#adapterContext('body'),
+    }
   }
 
   async put(
@@ -950,9 +1050,9 @@ class RunContext implements Run {
     }
   }
 
-  async sleep(duration: Duration): Promise<void> {
+  async sleep(duration: Duration, options: { id?: string } = {}): Promise<void> {
     const ms = parseDuration(duration, 'sleep')
-    const entry = this.trace.begin('sleep', 'sleep', `sleep ${formatDuration(ms)}`)
+    const entry = this.trace.begin('sleep', options.id ?? 'sleep', `sleep ${formatDuration(ms)}`)
     await this.#clock.sleep(ms, this.signal)
     this.trace.succeed(entry)
   }
@@ -1163,10 +1263,11 @@ export async function executeRun<T, S extends SourceMap = NoRefs, C extends Chec
     cleanup,
     ...(ledgerKept ? { ledgerFile: ledgerKept } : {}),
     exchanges: run.recorder.all,
+    warnings: run.warnings,
     ...(failure ? { error: describeError(failure.error) } : {}),
   }
 
-  if (failure) throw appendToMessage(failure.error, formatRun(report))
+  if (failure) throw attachReport(appendToMessage(failure.error, formatRun(report)), report)
   if (cleanupFailed) {
     const problems = cleanup
       .filter((outcome) => outcome.status !== 'ok')
@@ -1176,9 +1277,14 @@ export async function executeRun<T, S extends SourceMap = NoRefs, C extends Chec
       )
     const where = ledgerKept ? `\nRecorded in ${ledgerKept}; "dye sweep" will retry it.` : ''
     if (failsOnCleanup) {
-      throw appendToMessage(
-        new DyeCleanupError(`Cleanup failed for run ${run.short}:\n${problems.join('\n')}${where}`),
-        formatRun(report),
+      throw attachReport(
+        appendToMessage(
+          new DyeCleanupError(
+            `Cleanup failed for run ${run.short}:\n${problems.join('\n')}${where}`,
+          ),
+          formatRun(report),
+        ),
+        report,
       )
     }
     run.log.warn(

@@ -457,7 +457,7 @@ interface Run<S = SourceMap, C = CheckpointMap> {
   readonly dyes: Record<string, string>
   uid(name: string, spec?: DyeSpec): string
 
-  fixture<P, D>(fixture: Fixture<P, D>, params?: P): Promise<D>
+  fixture<P, D>(fixture: Fixture<P, D>, params?: P, opts?: { id?: string }): Promise<D>   // id: trace id
   tap(checkpoint: keyof C | CheckpointDef): Promise<void>     // open + wait until live (§7.5)
   put(source: keyof S | SourceDef, payload: unknown, opts?: PutOptions): Promise<PutResult>
   reach(checkpoint: keyof C | CheckpointDef, opts?: ReachOptions): Promise<Observation>
@@ -465,7 +465,7 @@ interface Run<S = SourceMap, C = CheckpointMap> {
   never(checkpoint: keyof C | CheckpointDef, opts: NeverOptions): Promise<void>
   eventually<T>(label: string, fn: (attempt: number) => Promise<T>, opts?: EventuallyOptions): Promise<T>
   step<T>(label: string, fn: () => Promise<T>): Promise<T>      // custom traced step
-  sleep(duration: Duration): Promise<void>
+  sleep(duration: Duration, opts?: { id?: string }): Promise<void>
   onCleanup(fn: () => unknown, label?: string): void
 
   readonly api: Record<string, HttpClient>   // from config.apis
@@ -802,7 +802,13 @@ A field only some targets take is checked when the file loads, for example `subj
 - Clients other than the bundled five must be installed by the user; the error message says which package to install.
 - ARNs in `input` go through the guard.
 
-**`run`** loads a module whose default export is `(run: Run, args) => Promise<unknown>`.
+**`run`** loads a module whose default export is `(run: Run, args) => Promise<unknown>`. The path is relative to the scenario file, and the module is loaded with jiti, so it can be TypeScript.
+
+**Step results** are plain JSON: dates become ISO strings and bytes base64. A `put` gives `{ id, at, meta }`, and a `reach` gives the observation without its `raw` record. A step's id is also its trace entry's id, so `trace.between` and latency assertions use it, and `name` sets the entry's label.
+
+**`call`** without `expect` doesn't check the response. Its `within` is the request's timeout.
+
+**`aws`** finds `@aws-sdk/client-<service>` in the project first, then among dye-test's own dependencies. Its output leaves out the SDK's `$metadata`.
 
 **`eventually` repeats one step until it passes.** The value is either an HTTP request line (shorthand for a nested `call`), or a nested `call`, `aws` or `run` step:
 
@@ -858,7 +864,12 @@ fixtures:
       api: crm
 ```
 
-Fixtures are created in order, can reference earlier ones, and are deleted in reverse order. A fixture's `delete` can also reference its own data, as `${fixtures.<its id>…}`. Without `data`, an inline fixture's data is the create response's `body`. An inline fixture's `delete` step is written to the ledger already interpolated, so sweep can replay it without the scenario file.
+Fixtures are created in order, can reference earlier ones, and are deleted in reverse order. A fixture's `delete` can also reference its own data, as `${fixtures.<its id>…}`.
+
+- **Create:** without `expect`, a create must answer 2xx; with it, `expect` decides.
+- **Data:** without `data`, an inline fixture's data is the create response's `body`.
+- **Delete:** it succeeds on a 2xx or 3xx, and on 404 or 410, which mean the thing is already gone.
+- **Ledger:** an inline fixture's `delete` is written to the ledger as an `http` entry, already interpolated: `{ method, target, api, headers, query, body }`. Sweep replays it with the config's `apis`, so it needs no scenario file.
 
 ### 8.4 Interpolation
 
@@ -1099,7 +1110,7 @@ Each step adds a trace entry: `{ id, kind, label, status, startedAt, endedAt, at
 ### 11.1 Cleanup registry
 
 - **What is registered:** fixture deletes, auto-cleanups from puts, `run.onCleanup()` callbacks, and YAML `cleanup:` steps.
-- **Order:** last in, first out. YAML `cleanup:` steps are registered after fixtures and before steps. So they run after step cleanups and before fixture deletes.
+- **Order:** last in, first out. YAML `cleanup:` steps are registered after fixtures and before steps. So they run after step cleanups and before fixture deletes, and among themselves in file order.
 - **When:** always, in a `finally` block, whether the run passed, failed, timed out or was aborted.
 - **Timeouts and errors:** each entry has a 30 s timeout, and the whole cleanup 2 minutes. Errors are collected, and one failure doesn't stop the rest.
 - **Reporting failures:** failures are always reported. With `cleanupFailures: 'warn'` (the default) the test still passes; with `'fail'`, it fails. Either way, failed entries stay in the ledger for sweep.
@@ -1117,7 +1128,7 @@ Each step adds a trace entry: `{ id, kind, label, status, startedAt, endedAt, at
 
   - `fixture`: the fixture name plus its JSON data. Sweep finds the delete hook by name in the config's `fixtures` modules.
   - `aws`: a command descriptor, for example `s3 DeleteObject { Bucket, Key, VersionId }`.
-  - `http`: an inline YAML fixture's delete step, already interpolated.
+  - `http`: an inline YAML fixture's delete request, already interpolated (§8.3).
 - **Local ledger:** `.dye/ledger/<runId>.jsonl`, one file per run, so parallel workers never share a file. The file is deleted once every entry has completed.
 - **Shared ledger (optional):** with `ledger.s3`, entries are also written to `<prefix>/<runId>.json`, so a later CI job can sweep what a crashed CI job left behind. The bucket is test infrastructure, not part of the system under test.
 - **Fixture requirements:** fixture `data` must be JSON-serialisable, and `delete` must work from `data` and its context alone, with no closures over the run.
@@ -1292,7 +1303,8 @@ When a run fails:
   cleanup   sku deleted
 ```
 
-- **JSON reports:** the CLI always writes `.dye/runs/<runId>.json`; tests write it when `report.dir` is set. A report holds the run id, scenario, environment, account, status, timings, every trace entry, matched and near-miss observations, cleanup results, warnings and errors.
+- **JSON reports:** the CLI always writes `.dye/runs/<runId>.json`; tests write it when `report.dir` is set. A report holds the run id, scenario, environment, account, status, timings, every trace entry, matched and near-miss observations, cleanup results, warnings (such as a latency `warnOver`) and errors.
+- **Errors and reports:** a run that fails throws its error with the trace appended, and the error also carries the run's report, which the CLI's reporters read.
 - **JUnit XML** (CLI only): one test case per scenario. The failure message is the "stuck between" summary, and the trace goes in system-out. Under Vitest or Jest, use the runner's own JUnit reporter; the trace is in the error message.
 - **Payloads:** reports include payloads for observations that matched or near-missed (`report.payloads: 'matched'`), or none (`'none'`).
 - **Logging:** `DYE_LOG=debug` logs every AWS command (name and target, without payloads) and the tap host's activity.

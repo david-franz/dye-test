@@ -1,15 +1,10 @@
-import { join } from 'node:path'
-import { dyeDir } from './config/local'
 import { type CheckpointMap, type Flow, isFlow, type SourceMap } from './flow'
 import type { EnvironmentConnector } from './ports'
 import { ensureReady, formatReadyResult } from './ready'
 import type { DyeSpec } from './run/ids'
 import { executeRun, type Run, type RunResult } from './run/run'
-import { buildApis, type Session, SessionCache } from './session'
-import { BrokerClient, brokerAddress } from './taps/broker'
-import { TapRouter } from './taps/router'
-import { createTapHost } from './taps/session'
-import type { TapService } from './taps/types'
+import { runInitFor } from './runs'
+import { SessionCache } from './session'
 import type { Duration } from './time/duration'
 
 export interface RunOptions {
@@ -39,23 +34,6 @@ export function createDye(
   connector: EnvironmentConnector,
   sessions = new SessionCache(connector),
 ): Dye {
-  // One tap service per session (environment), shared by every run in the process: the test
-  // runner's broker when the global setup started one for this environment, else a host in this
-  // process (spec §9.1, §9.2).
-  const hosts = new WeakMap<Session, TapService>()
-  const tapsFor = (session: Session): TapService => {
-    let taps = hosts.get(session)
-    if (!taps) {
-      taps = new TapRouter({
-        ...brokerFor(session),
-        local: () => createTapHost(session),
-        log: session.log,
-      })
-      hosts.set(session, taps)
-    }
-    return taps
-  }
-
   async function run<T>(
     flowOrFn: Flow | ((run: Run) => Promise<T> | T),
     fnOrOptions?: ((run: Run) => Promise<T> | T) | RunOptions,
@@ -69,51 +47,17 @@ export function createDye(
       options.env ? { env: { name: options.env, source: 'options' } } : {},
     )
     for (const result of await ensureReady(session)) session.log.info(formatReadyResult(result))
-    const { config } = session.loaded
     return executeRun(
-      {
+      runInitFor(session, {
         name: options.name ?? currentTestName() ?? flow?.name ?? 'dye run',
-        owner: session.owner,
-        environment: session.info,
-        vars: session.environment.vars,
-        apis: buildApis(config, session),
-        awsConfig: session.connection.awsConfig,
-        adapterSession: session.adapters,
-        taps: tapsFor(session),
         ...(flow ? { flow } : {}),
-        ledgerDir: join(dyeDir(session.loaded.root), 'ledger'),
-        log: session.log,
-        ...(config.cleanupFailures ? { cleanupFailures: config.cleanupFailures } : {}),
-        ...(config.defaults?.cleanupTimeout !== undefined
-          ? { cleanupTimeout: config.defaults.cleanupTimeout }
-          : {}),
-        ...(config.marker !== undefined ? { marker: config.marker } : {}),
-        ...(options.timeout !== undefined
-          ? { timeout: options.timeout }
-          : config.defaults?.timeout !== undefined
-            ? { timeout: config.defaults.timeout }
-            : {}),
-        ...(config.defaults?.within !== undefined ? { within: config.defaults.within } : {}),
+        ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
         ...(options.dyes ? { dyes: options.dyes } : {}),
-        ...(config.dye ? { dyeSpec: config.dye } : {}),
-      },
+      }),
       fn,
     )
   }
   return { run: run as Dye['run'] }
-}
-
-/** The global setup's broker, if it serves this session's environment and account. */
-function brokerFor(session: Session): { broker?: TapService } {
-  const address = brokerAddress()
-  if (!address) return {}
-  if (address.environment !== session.info.name || address.account !== session.info.accountId) {
-    session.log.debug(
-      `the tap broker serves ${address.environment} (${address.account}); this run uses ${session.info.name}, so its taps are hosted here`,
-    )
-    return {}
-  }
-  return { broker: new BrokerClient(address) }
 }
 
 /**

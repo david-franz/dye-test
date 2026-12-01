@@ -4,6 +4,7 @@ import { createRunFetch } from '../http/fetch'
 import type { AdapterContext, CleanupDescriptor, Resolved, TapCheckpoint } from './adapters'
 import type { FixtureContext } from './cleanup/fixture'
 import { loadFixtureRegistry } from './cleanup/fixture-registry'
+import { runHttpCleanup } from './cleanup/http'
 import { findStaleLedgers, type ReplayResult, replayLedger } from './cleanup/ledger'
 import { dyeDir } from './config/local'
 import { DEFAULTS } from './defaults'
@@ -153,7 +154,12 @@ async function sweepLedgers(
   const aws = deps.replayer(sweepContext(session))
   const out: LedgerSweep[] = []
   for (const ledger of ledgers) {
-    const results = await replayLedger(ledger, { registry, context, aws })
+    const results = await replayLedger(ledger, {
+      registry,
+      context,
+      aws,
+      http: (request) => runHttpCleanup(context, request),
+    })
     out.push({
       runId: ledger.runId,
       file: ledger.file,
