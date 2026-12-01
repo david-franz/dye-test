@@ -735,8 +735,8 @@ Every error extends `DyeError`, and its `message` includes the run's trace summa
   - resolve credentials and run the guard once;
   - run the readiness checks (§4.5);
   - print the banner;
-  - sweep the owner's stale taps;
-  - start the broker (§9.2).
+  - sweep the owner's stale taps (`sweep.auto`, §11.3);
+  - start the broker (§9.2), which the Vitest setup's returned teardown and `dye-test/jest/teardown` stop.
 
   Without the setup, each worker process hosts its own taps. That works, but creates one tap queue per worker per topic.
 - **`yamlSuite(globs)`** (`dye-test/vitest`) registers each YAML scenario as a Vitest test, so YAML and TypeScript tests share one invocation, one broker and one report.
@@ -956,14 +956,18 @@ The run applies `match` and counts observations; the tap host only correlates. T
 
 When the global setup is used (§7.11), the tap host runs in the test runner's main process and workers talk to it.
 
-- **Transport:** HTTP/1.1 with JSON, over a Unix domain socket (a named pipe on Windows) in the OS temp directory. The socket path and a random token are passed to workers in `DYE_TEST_BROKER`, and also through Vitest's `provide`. **(verify)** that the variable reaches workers in Vitest's threads and forks pools and in Jest.
-- **Operations:**
-  - `openTap(spec)` → `{ tapId, liveSince, readyAt }`;
-  - `register(tapId, path, values)`;
-  - `wait(tapId, query, deadline)` → observations, or a timeout with diagnostics;
-  - `release(runId)`.
-- **Function matchers:** functions can't cross the socket. The broker filters by `correlate` value and returns the candidates, and the worker applies function matchers.
-- **Fallback:** if `DYE_TEST_BROKER` is missing, or the broker can't be reached at start, the worker uses its own tap host and logs a warning.
+- **Transport:** HTTP/1.1 with JSON, over a Unix domain socket (a named pipe on Windows) in the OS temp directory. The socket path, a random token, and the broker's environment and account are passed to workers in `DYE_TEST_BROKER`. It reaches workers in Vitest's forks and threads pools and in Jest's, because the global setup sets it before they start.
+- **Operations:** the tap host's own (§15), one route each:
+  - `open(spec)` → `{ tapId, label, createdAt, coversFrom }`, opened with the broker's own adapters and checked by the broker's account guard;
+  - `include(tapId, hint)`, `info(tapId)`;
+  - `begin(run)` and `end(runId)`;
+  - `wait(query)` → the correlated observations after a cursor, held for at most 20 s; the worker asks again until its own deadline;
+  - `diagnose(query)` → counts and near misses for a timeout message.
+- **Function matchers:** functions can't cross the socket. The broker only correlates, and the worker applies `match` (§9.1).
+- **Function `decode`:** for the same reason, a tap with a function `decode` is hosted in the worker.
+- **Environments:** a worker uses the broker only when its session's environment and account are the broker's. A run with another `env` hosts its own taps.
+- **Fallback:** if `DYE_TEST_BROKER` is missing, the worker uses its own tap host. If the broker can't be reached, it does the same and logs a warning.
+- **Teardown:** Vitest's setup returns a teardown that stops the broker; Jest's `dye-test/jest/teardown` does the same.
 
 The CLI always uses one in-process tap host for all of its scenarios.
 
@@ -1455,8 +1459,9 @@ Both platforms need the following:
   - Pin a 4.x LocalStack tag; releases from 2026.03 onwards need an auth token.
   - Each adapter.
   - Taps tested with native SNS → SQS wiring, so no Lambdas are needed.
-  - Two processes on one topic at the same time, both passing.
+  - Two processes on one topic at the same time, both passing. Child processes run the TypeScript sources with `node --import jiti/register`.
   - A process killed mid-run, then sweep.
+  - A nested Vitest run sharing one tap through the broker, in both pools.
   - Guard refusals.
 - **Hard rules:** a test-only SDK middleware records every command and fails the test on anything §1.4 forbids. Examples: `SetQueueAttributes` on a queue not named `dyetest-*`, or `PutBucketNotificationConfiguration` on any bucket.
 - **E2E** (real AWS sandbox account):
@@ -1476,9 +1481,9 @@ Each milestone ends with its exit check passing in CI.
 | **M0** Scaffold | Package layout, tsdown, Vitest, Biome, Changesets, GitHub Actions, LocalStack docker-compose (pinned 4.x), LICENSE, CONTRIBUTING | CI green on a trivial test |
 | **M1** Core + HTTP | Config, `.dye/` and layering; environment selection; credentials with profile detection; account guard; readiness gate; `login` and `env`; run context; ids and dyes; durations, paths, matchers; `eventually` (fixed and backoff intervals); cleanup registry; fixtures and local ledger; trace and console output; error formatting; HTTP client with SigV4; `run.fetch`; `dye.run()` | A TypeScript test creates a fixture over HTTP, `eventually`-asserts, cleans up and prints a trace, against a local HTTP stub. It also does the same through an openapi-fetch client using `run.fetch` |
 | **M2** AWS sources + lookups | Resource resolution and ARN guard; command allowlist middleware; Kinesis, SQS, SNS, S3 and DynamoDB puts (S3 and DynamoDB auto-cleanup; ledger descriptors); Kinesis readback; DynamoDB and S3 lookups; `run.aws.config` | LocalStack integration tests for every adapter |
-| **M3** Taps | Tap host; SNS tap (create, lease, lock, heartbeat, warm-up, confirm, FIFO, prefix filter); Kinesis tap (shard selection, read budget, backoff, resharding); ring buffer and near misses; `never`; sweep of taps and ledger (`dye sweep`); `dye tail`; broker with Vitest and Jest setups | Two concurrent processes on one topic both pass on LocalStack; a killed run is cleaned up by sweep; `tail` shows live messages; warm-up measured on real AWS |
+| **M3** Taps | Tap host; SNS tap (create, lease, lock, heartbeat, warm-up, confirm, FIFO, prefix filter); Kinesis tap (shard selection, read budget, backoff, resharding); ring buffer and near misses; `never`; sweep of taps and ledger (`dye sweep`); `dye tail`; broker with Vitest and Jest setups | Two concurrent processes on one topic both pass on LocalStack; a killed run is cleaned up by sweep; `tail` shows live messages; Vitest workers share one tap through the broker. (Measuring warm-up on real AWS moved to M5.) |
 | **M4** YAML + CLI | Schema (zod → JSON Schema); loader with line/column errors; interpolation; every step type, including `aws`, `run` and nested `eventually`; reserved OpenAPI syntax rejected with a clear message; flows from YAML; `run`, `validate`, `doctor`, `init` (with CI and LocalStack templates); JSON and JUnit reporters; `yamlSuite`; S3 ledger | The README's YAML example runs against LocalStack through the CLI, on both GitHub Actions and GitLab CI |
-| **M5** Prove + release | Reference stack; real-AWS e2e suite; dogfood on a real pipeline; IAM policy file; docs; publish 0.1.0 | Reference flow passes on real AWS in TypeScript and YAML |
+| **M5** Prove + release | Reference stack; real-AWS e2e suite, including measuring SNS warm-up; dogfood on a real pipeline; IAM policy file; docs; publish 0.1.0 | Reference flow passes on real AWS in TypeScript and YAML |
 
 **0.2:** OpenAPI operation calls in YAML (§8.2), with optional response checking against the schema.
 
@@ -1509,8 +1514,8 @@ Each milestone ends with its exit check passing in CI.
 
 ## 20. Open questions
 
-1. **SNS warm-up:** how long until a new SQS subscription reliably receives messages? Measure on real AWS in M3, then set `taps.warmup`.
-2. **Broker address:** does `DYE_TEST_BROKER`, set in global setup, reach Vitest (threads and forks pools) and Jest workers? If not, use Vitest `provide` plus a Jest-specific mechanism.
+1. **SNS warm-up:** how long until a new SQS subscription reliably receives messages? Measure on real AWS in M5 (moved from M3, which had no sandbox account), then set `taps.warmup`.
+2. ~~**Broker address:** does `DYE_TEST_BROKER`, set in global setup, reach Vitest (threads and forks pools) and Jest workers? If not, use Vitest `provide` plus a Jest-specific mechanism.~~ **Answered in M3:** yes for Vitest's forks and threads pools, checked by a nested Vitest run in the exit test, and for Jest 30, checked by hand against the built CommonJS package.
 3. **LocalStack 4.x fidelity:** message-body filter policies, FIFO topic subscriptions, `ListShards` filters. **Found in M2:**
    - LocalStack 4.14 accepts `ExpectedBucketOwner` but doesn't enforce it: a wrong owner gets 404 rather than 403. So the owner check is only proven on real AWS (M5).
    - Kinesis readback with `AT_SEQUENCE_NUMBER` works.

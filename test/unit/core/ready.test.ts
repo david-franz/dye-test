@@ -36,6 +36,7 @@ async function useConfig(ready: string) {
   }
   const extra = `
 config.apis = { inventory: { baseUrl: ${JSON.stringify(stub.url)} } }
+config.sweep = { auto: 'off' }
 ;(config.environments as any).local.ready = ${ready}`
   vi.stubEnv('DYE_CONFIG', await dir.write('dye.config.ts', configSource(config, extra)))
 }
@@ -121,10 +122,21 @@ describe('globalSetup', () => {
       `[{ name: 'up', call: 'GET /version', api: 'inventory', interval: '10ms', expect: { status: 200 } }]`,
     )
     const out: string[] = []
-    await globalSetup({ connector: fakeConnector(), write: (t) => out.push(t) })
+    const env: NodeJS.ProcessEnv = { ...process.env, DYE_SKIP_READY: '' }
+    const teardown = await globalSetup({
+      connector: fakeConnector(),
+      write: (t) => out.push(t),
+      env,
+    })
     expect(out).toHaveLength(1)
     expect(out[0]).toMatch(
       /^dye {2}env=local {2}account=000000000000 {2}role=Developer {2}via=localstack {2}region=us-east-1\nready: up ✓ \d+ms \(3 tries\)$/,
     )
+    expect(JSON.parse(env.DYE_TEST_BROKER ?? '{}')).toMatchObject({
+      environment: 'local',
+      account: '000000000000',
+    })
+    await teardown()
+    expect(env.DYE_TEST_BROKER).toBeUndefined()
   })
 })

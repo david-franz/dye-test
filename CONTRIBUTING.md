@@ -25,6 +25,8 @@ npm run localstack:down
 
 Set `AWS_ENDPOINT_URL` if LocalStack is somewhere other than `http://localhost:4566`.
 
+If integration tests start timing out across the board, including ones that only call STS, restart LocalStack (`npm run localstack:down && npm run localstack:up`). A LocalStack that has been up for hours and has served many aborted long polls can stall; a fresh one runs the suite in about 10 s.
+
 ## Scripts
 
 | Script | What it does |

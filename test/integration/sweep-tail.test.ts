@@ -228,7 +228,8 @@ describe('dye tail', () => {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line))
-    expect(lines.map((l) => l.body)).toEqual([{ n: 1 }, { n: 2 }])
+    // A standard topic and queue don't keep order (spec §9.7), so compare as a set.
+    expect(lines.map((l) => l.body).sort((a, b) => a.n - b.n)).toEqual([{ n: 1 }, { n: 2 }])
     expect(stderr).toMatch(/^dye {2}env=local/)
   }, 60_000)
 })

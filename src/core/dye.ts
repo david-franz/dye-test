@@ -6,6 +6,8 @@ import { ensureReady, formatReadyResult } from './ready'
 import type { DyeSpec } from './run/ids'
 import { executeRun, type Run, type RunResult } from './run/run'
 import { buildApis, type Session, SessionCache } from './session'
+import { BrokerClient, brokerAddress } from './taps/broker'
+import { TapRouter } from './taps/router'
 import { createTapHost } from './taps/session'
 import type { TapService } from './taps/types'
 import type { Duration } from './time/duration'
@@ -37,15 +39,21 @@ export function createDye(
   connector: EnvironmentConnector,
   sessions = new SessionCache(connector),
 ): Dye {
-  // One tap host per session (environment), shared by every run in the process (spec §9.1).
+  // One tap service per session (environment), shared by every run in the process: the test
+  // runner's broker when the global setup started one for this environment, else a host in this
+  // process (spec §9.1, §9.2).
   const hosts = new WeakMap<Session, TapService>()
   const tapsFor = (session: Session): TapService => {
-    let host = hosts.get(session)
-    if (!host) {
-      host = createTapHost(session)
-      hosts.set(session, host)
+    let taps = hosts.get(session)
+    if (!taps) {
+      taps = new TapRouter({
+        ...brokerFor(session),
+        local: () => createTapHost(session),
+        log: session.log,
+      })
+      hosts.set(session, taps)
     }
-    return host
+    return taps
   }
 
   async function run<T>(
@@ -93,6 +101,19 @@ export function createDye(
     )
   }
   return { run: run as Dye['run'] }
+}
+
+/** The global setup's broker, if it serves this session's environment and account. */
+function brokerFor(session: Session): { broker?: TapService } {
+  const address = brokerAddress()
+  if (!address) return {}
+  if (address.environment !== session.info.name || address.account !== session.info.accountId) {
+    session.log.debug(
+      `the tap broker serves ${address.environment} (${address.account}); this run uses ${session.info.name}, so its taps are hosted here`,
+    )
+    return {}
+  }
+  return { broker: new BrokerClient(address) }
 }
 
 /**
