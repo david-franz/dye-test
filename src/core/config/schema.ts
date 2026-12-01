@@ -19,6 +19,8 @@ export type EnvValue<T> = T | ((ctx: EnvContext) => T)
 export interface ReadyContext extends EnvContext {
   api: Record<string, HttpClient>
   http: HttpClient
+  /** For generated API clients (spec §7.9). */
+  fetch: typeof fetch
 }
 
 const isFunction = (value: unknown) => typeof value === 'function'

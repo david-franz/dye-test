@@ -8,6 +8,8 @@ export interface FixtureContext {
   vars: Vars
   api: Readonly<Record<string, HttpClient>>
   http: HttpClient
+  /** For generated API clients (spec §7.9). */
+  fetch: typeof fetch
   aws: { readonly config: Readonly<Record<string, unknown>> }
   log: Logger
 }

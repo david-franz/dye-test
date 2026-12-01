@@ -284,6 +284,7 @@ function context() {
     vars: {},
     api: { inventory: createHttpClient({ baseUrl: stub.url }) },
     http,
+    fetch: globalThis.fetch,
     aws: { config: {} },
     log: createLogger('silent'),
   }

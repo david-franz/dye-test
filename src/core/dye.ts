@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { dyeDir } from './config/local'
 import { type Flow, isFlow } from './flow'
 import type { EnvironmentConnector } from './ports'
+import { ensureReady, formatReadyResult } from './ready'
 import type { DyeSpec } from './run/ids'
 import { executeRun, type Run, type RunResult } from './run/run'
 import { buildApis, SessionCache } from './session'
@@ -42,6 +43,7 @@ export function createDye(
     const session = await sessions.get(
       options.env ? { env: { name: options.env, source: 'options' } } : {},
     )
+    for (const result of await ensureReady(session)) session.log.info(formatReadyResult(result))
     const { config } = session.loaded
     return executeRun(
       {

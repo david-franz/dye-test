@@ -1,4 +1,5 @@
 import { createHttpClient, type HttpClient, type HttpClientInit } from '../../http/client'
+import { createRunFetch, type FetchApi } from '../../http/fetch'
 import type { Fixture, FixtureContext, Json } from '../cleanup/fixture'
 import { LocalLedger } from '../cleanup/ledger'
 import { CleanupRegistry } from '../cleanup/registry'
@@ -53,6 +54,11 @@ export interface Run {
   readonly api: Readonly<Record<string, HttpClient>>
   /** HTTP with absolute URLs. */
   readonly http: HttpClient
+  /**
+   * A standard fetch for generated API clients: requests to a configured API get its headers and
+   * signing, plus the marker, and are recorded for traces (spec §7.9).
+   */
+  readonly fetch: typeof fetch
   /** Config for any AWS SDK v3 client: `new XClient(run.aws.config)`. */
   readonly aws: { readonly config: Readonly<Record<string, unknown>> }
   readonly trace: Trace
@@ -111,6 +117,7 @@ class RunContext implements Run {
   readonly trace: Trace
   readonly http: HttpClient
   readonly api: Readonly<Record<string, HttpClient>>
+  readonly fetch: typeof fetch
   readonly aws: { readonly config: Readonly<Record<string, unknown>> }
   readonly environment: EnvInfo
   readonly vars: Vars
@@ -164,6 +171,11 @@ class RunContext implements Run {
         createHttpClient({ ...spec, ...bound }),
       ]),
     )
+    const fetchApis: Record<string, FetchApi> = {}
+    for (const [name, spec] of Object.entries(init.apis ?? {})) {
+      if (spec.baseUrl) fetchApis[name] = { ...spec, baseUrl: spec.baseUrl }
+    }
+    this.fetch = createRunFetch({ ...bound, apis: fetchApis })
 
     const declared = Object.entries(init.dyes ?? {})
     if (declared.length === 0) {
@@ -201,6 +213,7 @@ class RunContext implements Run {
       vars: this.vars,
       api: this.api,
       http: this.http,
+      fetch: this.fetch,
       aws: this.aws,
       log: this.log,
     }
