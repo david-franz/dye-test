@@ -1,5 +1,6 @@
 import { STSClient } from '@aws-sdk/client-sts'
 import type { Connection, EnvironmentConnector } from '../core/ports'
+import { guardClient } from './clients'
 import { pickProfile, resolveCredentials } from './credentials'
 import { verifyIdentity } from './guard'
 import { createSigV4Signer } from './signer'
@@ -13,8 +14,9 @@ export const awsConnector: EnvironmentConnector = {
       credentials: credentials.credentials,
       // Emulators get their endpoint. Real AWS ignores AWS_ENDPOINT_URL and endpoint_url settings,
       // so a variable left over from LocalStack work can't redirect a real run (spec §5.1).
+      // Emulators also need path-style S3 addressing; other clients ignore the option.
       ...(environment.endpoint
-        ? { endpoint: environment.endpoint }
+        ? { endpoint: environment.endpoint, forcePathStyle: true }
         : { ignoreConfiguredEndpointUrls: true }),
     }
     if (environment.kind === 'aws') {
@@ -27,7 +29,9 @@ export const awsConnector: EnvironmentConnector = {
       }
     }
     options.log.debug(`connecting to ${environment.name} via ${credentials.via}`)
-    const identity = await verifyIdentity(environment, new STSClient(awsConfig), credentials)
+    const sts = new STSClient(awsConfig)
+    guardClient(sts, 'sts') // R1: only GetCallerIdentity
+    const identity = await verifyIdentity(environment, sts, credentials)
     return {
       identity,
       via: credentials.via,

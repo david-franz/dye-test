@@ -1,0 +1,186 @@
+import { GetObjectCommand, HeadObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import {
+  PurgeQueueCommand,
+  SendMessageCommand,
+  SetQueueAttributesCommand,
+  SQSClient,
+} from '@aws-sdk/client-sqs'
+import { afterEach, describe, expect, it } from 'vitest'
+import { ALLOWLISTS, checkCommand, ownQueue } from '../../../src/aws/allowlist'
+import { clientFor, describeTarget, guardClient } from '../../../src/aws/clients'
+import { DyeGuardError } from '../../../src/core/errors'
+import { createLogger } from '../../../src/core/log'
+import { forbiddenReason, recordAwsCommands } from '../../helpers/aws-recorder'
+
+interface SentRequest {
+  method: string
+  path: string
+  headers: Record<string, string>
+}
+
+/** SDK config whose requests never leave the process: each is recorded, then rejected. */
+function offline() {
+  const sent: SentRequest[] = []
+  const config = {
+    region: 'us-east-1',
+    credentials: { accessKeyId: 'a', secretAccessKey: 'b' },
+    maxAttempts: 1,
+    requestHandler: {
+      handle: async (request: SentRequest) => {
+        sent.push(request)
+        throw Object.assign(new Error('offline'), { name: 'Offline' })
+      },
+    },
+  }
+  return { sent, config }
+}
+
+const QUEUE = 'https://sqs.us-east-1.amazonaws.com/111111111111/orders'
+const log = createLogger('silent')
+
+describe('checkCommand', () => {
+  it('allows the commands on the service list', () => {
+    expect(() => checkCommand('sqs', 'SendMessage', {})).not.toThrow()
+    expect(() => checkCommand('sts', 'GetCallerIdentity', {})).not.toThrow()
+  })
+
+  it('blocks anything else, naming the command and what the client may send', () => {
+    expect(() => checkCommand('sqs', 'PurgeQueue', {})).toThrow(DyeGuardError)
+    expect(() => checkCommand('sqs', 'PurgeQueue', {})).toThrow(
+      'dye-test blocked sqs:PurgeQueue: its sqs client only sends GetQueueUrl, SendMessage (hard rules, spec §1.4).',
+    )
+    expect(() => checkCommand('sts', 'AssumeRole', {})).toThrow(DyeGuardError)
+    expect(() => checkCommand('s3', 'toString', {})).toThrow(DyeGuardError)
+  })
+
+  it('applies input rules, such as only touching dye-test queues', () => {
+    const allowlist = { ReceiveMessage: ownQueue }
+    expect(() =>
+      checkCommand(
+        'sqs',
+        'ReceiveMessage',
+        { QueueUrl: `${QUEUE.replace('orders', 'dyetest-me-abc-1234-0')}` },
+        allowlist,
+      ),
+    ).not.toThrow()
+    expect(() => checkCommand('sqs', 'ReceiveMessage', { QueueUrl: QUEUE }, allowlist)).toThrow(
+      "dye-test blocked sqs:ReceiveMessage: orders isn't a dye-test queue (dyetest-*)",
+    )
+  })
+
+  it('never lets a service client configure application resources', () => {
+    for (const [service, allowlist] of Object.entries(ALLOWLISTS)) {
+      for (const command of Object.keys(allowlist)) {
+        expect(forbiddenReason({ service: service as never, command, input: {} })).toBeUndefined()
+      }
+    }
+  })
+})
+
+describe('guardClient', () => {
+  it('blocks a command before any request is sent', async () => {
+    const { sent, config } = offline()
+    const sqs = new SQSClient(config)
+    guardClient(sqs, 'sqs')
+    await expect(sqs.send(new PurgeQueueCommand({ QueueUrl: QUEUE }))).rejects.toThrow(
+      DyeGuardError,
+    )
+    expect(sent).toHaveLength(0)
+    await expect(
+      sqs.send(new SendMessageCommand({ QueueUrl: QUEUE, MessageBody: 'x' })),
+    ).rejects.toThrow('offline')
+    expect(sent).toHaveLength(1)
+  })
+
+  it('sends ExpectedBucketOwner on every S3 call', async () => {
+    const { sent, config } = offline()
+    const s3 = new S3Client({ ...config, forcePathStyle: true })
+    guardClient(s3, 's3', { account: '111111111111' })
+    await s3.send(new HeadObjectCommand({ Bucket: 'b', Key: 'k' })).catch(() => {})
+    await s3
+      .send(new GetObjectCommand({ Bucket: 'b', Key: 'k', ExpectedBucketOwner: '222222222222' }))
+      .catch(() => {})
+    expect(sent.map((r) => r.headers['x-amz-expected-bucket-owner'])).toEqual([
+      '111111111111',
+      '222222222222',
+    ])
+  })
+
+  it('logs each command with its target, never the payload', async () => {
+    const { config } = offline()
+    const lines: string[] = []
+    const sqs = new SQSClient(config)
+    guardClient(sqs, 'sqs', { log: createLogger('debug', (line) => lines.push(line)) })
+    await sqs
+      .send(new SendMessageCommand({ QueueUrl: QUEUE, MessageBody: 'secret' }))
+      .catch(() => {})
+    expect(lines).toEqual([`dye: aws sqs SendMessage ${QUEUE}`])
+  })
+
+  it('describes targets for every service', () => {
+    expect(describeTarget({ Bucket: 'b', Key: 'k/1' })).toBe('b/k/1')
+    expect(describeTarget({ StreamName: 's' })).toBe('s')
+    expect(describeTarget({ TopicArn: 'arn:t' })).toBe('arn:t')
+    expect(describeTarget({ TableName: 't' })).toBe('t')
+    expect(describeTarget({ ShardIterator: 'x' })).toBe('')
+  })
+})
+
+describe('clientFor', () => {
+  it('makes one client per session config and service', () => {
+    const a = offline().config
+    const b = offline().config
+    const first = clientFor({ awsConfig: a, account: '1', log }, 'sqs', (c) => new SQSClient(c))
+    const again = clientFor({ awsConfig: a, account: '1', log }, 'sqs', (c) => new SQSClient(c))
+    const other = clientFor({ awsConfig: b, account: '1', log }, 'sqs', (c) => new SQSClient(c))
+    expect(again).toBe(first)
+    expect(other).not.toBe(first)
+  })
+
+  it('gives every client the allowlist', async () => {
+    const { sent, config } = offline()
+    const sqs = clientFor({ awsConfig: config, account: '1', log }, 'sqs', (c) => new SQSClient(c))
+    await expect(sqs.send(new PurgeQueueCommand({ QueueUrl: QUEUE }))).rejects.toThrow(
+      DyeGuardError,
+    )
+    expect(sent).toHaveLength(0)
+  })
+})
+
+describe('the hard-rule recorder', () => {
+  let recorder: ReturnType<typeof recordAwsCommands> | undefined
+  afterEach(() => recorder?.stop())
+
+  it('records what is sent and flags commands the hard rules forbid', async () => {
+    recorder = recordAwsCommands()
+    const { config } = offline()
+    const sqs = new SQSClient(config)
+    // A deliberately too-permissive allowlist: the recorder must still catch it.
+    guardClient(sqs, 'sqs', { allowlist: { SendMessage: true, SetQueueAttributes: true } })
+    await sqs.send(new SendMessageCommand({ QueueUrl: QUEUE, MessageBody: 'x' })).catch(() => {})
+    await sqs
+      .send(new SetQueueAttributesCommand({ QueueUrl: QUEUE, Attributes: { DelaySeconds: '5' } }))
+      .catch(() => {})
+    expect(recorder.names()).toEqual(['sqs:SendMessage', 'sqs:SetQueueAttributes'])
+    expect(recorder.violations()).toEqual([
+      expect.stringContaining(
+        'sqs:SetQueueAttributes {"QueueUrl":"https://sqs.us-east-1.amazonaws.com/111111111111/orders"',
+      ),
+    ])
+  })
+
+  it('knows the rules for each service', () => {
+    const reason = (service: string, command: string, input = {}) =>
+      forbiddenReason({ service: service as never, command, input })
+    expect(reason('s3', 'PutBucketNotificationConfiguration')).toMatch(/^R4/)
+    expect(reason('s3', 'DeleteObject')).toBeUndefined()
+    expect(reason('kinesis', 'RegisterStreamConsumer')).toMatch(/^R4/)
+    expect(reason('dynamodb', 'UpdateItem')).toMatch(/^R4/)
+    expect(reason('sqs', 'DeleteQueue', { QueueUrl: `${QUEUE}` })).toMatch(/^R3/)
+    expect(reason('sqs', 'DeleteQueue', { QueueUrl: `${QUEUE}/../dyetest-x` })).toBeUndefined()
+    expect(reason('sqs', 'CreateQueue', { QueueName: 'orders' })).toMatch(/^R5/)
+    expect(reason('sns', 'Subscribe', { Endpoint: 'arn:aws:sqs:r:1:orders' })).toMatch(/^R4/)
+    expect(reason('sns', 'Subscribe', { Endpoint: 'arn:aws:sqs:r:1:dyetest-me' })).toBeUndefined()
+    expect(reason('sts', 'AssumeRole')).toMatch(/^R1/)
+  })
+})

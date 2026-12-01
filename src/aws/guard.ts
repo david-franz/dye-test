@@ -54,17 +54,8 @@ export async function verifyIdentity(
   return identity
 }
 
-/** Checks that an ARN belongs to an allowed account. ARNs without an account (S3) pass. */
-export function assertArnAllowed(arn: string, allowedAccounts: readonly string[]): void {
-  const parts = arn.split(':')
-  if (parts[0] !== 'arn' || parts.length < 6) {
-    throw new DyeGuardError(`"${arn}" isn't an ARN.`)
-  }
-  const account = parts[4]
-  if (account && !allowedAccounts.includes(account)) {
-    throw new DyeGuardError(`${arn} is in account ${account}, which isn't in allowedAccounts.`)
-  }
-}
+// The ARN check lives in core, so adapters' resolution can use it (spec §5.3).
+export { assertArnAllowed } from '../core/arn'
 
 /** `arn:aws:sts::111:assumed-role/TestRunner/session` → `TestRunner`; users keep `user/name`. */
 export function principalFromArn(arn: string): string {

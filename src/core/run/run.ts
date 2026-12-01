@@ -1,5 +1,20 @@
 import { createHttpClient, type HttpClient, type HttpClientInit } from '../../http/client'
 import { createRunFetch, type FetchApi } from '../../http/fetch'
+import type {
+  AdapterContext,
+  AdapterSession,
+  CheckpointRef,
+  KeyContext,
+  KeyValue,
+  Observation,
+  PutOptions,
+  PutResult,
+  ReachOptions,
+  Resolved,
+  SourceRef,
+} from '../adapters'
+import { isCheckpointRef, isSourceRef } from '../adapters'
+import { assertArnAllowed } from '../arn'
 import type { Fixture, FixtureContext, Json } from '../cleanup/fixture'
 import { LocalLedger } from '../cleanup/ledger'
 import { CleanupRegistry } from '../cleanup/registry'
@@ -11,6 +26,7 @@ import {
   DyeTimeoutError,
   errorSummary,
 } from '../errors'
+import type { CheckpointMap, Flow, NoRefs, SourceMap } from '../flow'
 import { createLogger, type Logger } from '../log'
 import type { EnvInfo, Vars } from '../ports'
 import { type Clock, systemClock } from '../time/clock'
@@ -27,8 +43,11 @@ export interface EventuallyOptions {
   interval?: Duration
 }
 
-/** The object a test receives (spec §7.1). Grows as milestones add sources and checkpoints. */
-export interface Run {
+/**
+ * The object a test receives (spec §7.1). With a flow, `put` and `reach` take the flow's source and
+ * checkpoint names; without one, they take source and checkpoint objects from `dye-test/aws`.
+ */
+export interface Run<S extends SourceMap = NoRefs, C extends CheckpointMap = NoRefs> {
   readonly id: string
   readonly short: string
   readonly name: string
@@ -39,6 +58,20 @@ export interface Run {
   uid(name: string, spec?: DyeSpec): string
   /** Creates a fixture for this run and registers its delete for cleanup (spec §11). */
   fixture<P, D>(fixture: Fixture<P, D>, params?: P): Promise<D>
+  /**
+   * Injects `payload` into a source (spec §7.3). What dye-test wrote to S3 or DynamoDB is deleted at
+   * the end of the run, unless `cleanup: false`.
+   */
+  put(
+    source: (keyof S & string) | SourceRef,
+    payload: unknown,
+    options?: PutOptions,
+  ): Promise<PutResult>
+  /** Waits until the dye reaches a checkpoint, and returns what was seen there (spec §7.5). */
+  reach(
+    checkpoint: (keyof C & string) | CheckpointRef,
+    options?: ReachOptions,
+  ): Promise<Observation>
   step<T>(label: string, fn: () => Promise<T> | T): Promise<T>
   sleep(duration: Duration): Promise<void>
   eventually<T>(
@@ -89,6 +122,10 @@ export interface RunInit {
   vars?: Vars
   apis?: Record<string, ApiClientSpec>
   awsConfig?: Record<string, unknown>
+  /** Lets `put` and `reach` take the flow's names. */
+  flow?: Flow
+  /** Identity, ARN guard and resolution cache, shared by the session's runs. */
+  adapterSession?: AdapterSession
   /** Add the dye-test-run marker to requests (spec §7.3). Default true. */
   marker?: boolean
   timeout?: Duration
@@ -132,6 +169,9 @@ class RunContext implements Run {
   readonly #clock: Clock
   readonly #dyeSpec: DyeSpec | undefined
   readonly #withinMs: number
+  readonly #flow: Flow | undefined
+  readonly #adapters: AdapterSession
+  readonly #marker: boolean
   #phase: 'body' | 'cleanup' = 'body'
 
   constructor(init: RunInit, clock: Clock) {
@@ -154,6 +194,14 @@ class RunContext implements Run {
     }
     this.vars = init.vars ?? {}
     this.aws = { config: init.awsConfig ?? {} }
+    this.#flow = init.flow
+    this.#marker = init.marker !== false
+    this.#adapters = init.adapterSession ?? {
+      account: this.environment.accountId,
+      partition: 'aws',
+      allowedAccounts: this.environment.accountId ? [this.environment.accountId] : [],
+      resolved: new Map(),
+    }
     this.ledger = init.ledgerDir
       ? new LocalLedger(init.ledgerDir, { runId: id, owner, environment: this.environment.name })
       : undefined
@@ -256,6 +304,175 @@ class RunContext implements Run {
     return data
   }
 
+  async put(
+    source: string | SourceRef,
+    payload: unknown,
+    options: PutOptions = {},
+  ): Promise<PutResult> {
+    const { ref, name } = this.#lookupSource(source)
+    const raw = this.#nameOf(ref)
+    const entry = this.trace.begin(
+      'put',
+      options.id ?? name ?? shortName(raw),
+      `put ${ref.service} ${shortName(raw)}`,
+    )
+
+    let started = this.#clock.now()
+    let outcome: Awaited<ReturnType<SourceRef['source']['put']>>
+    try {
+      const target = await this.#resolve(ref, raw)
+      entry.label = `put ${ref.service} ${target.name}`
+      const key = options.key ?? (ref.key !== undefined ? this.#evaluateKey(ref.key) : undefined)
+      started = this.#clock.now()
+      outcome = await ref.source.put(this.#adapterContext('body'), target, {
+        payload,
+        options: { ...options, ...(key !== undefined ? { key } : {}) },
+        marker: (options.marker ?? this.#marker) ? this.id : false,
+        dye: this.dye,
+      })
+    } catch (error) {
+      this.trace.fail(entry, errorSummary(error, 3))
+      throw error
+    }
+    const ended = this.#clock.now()
+    const at = outcome.at ?? {
+      ms: Math.round((started + ended) / 2),
+      clock: 'local' as const,
+      precisionMs: Math.ceil((ended - started) / 2),
+      source: 'request midpoint',
+    }
+
+    const descriptor = outcome.cleanup
+    if (descriptor && options.cleanup !== false) {
+      // Written before the test continues, so a crash from here on can still be cleaned up.
+      const ledgerId = await this.ledger?.record(
+        'aws',
+        `${descriptor.service}.${descriptor.command}`,
+        descriptor as unknown as Json,
+      )
+      this.cleanup.add(async () => {
+        if (!ref.source.cleanup) {
+          throw new Error(`The ${ref.service} adapter can't run ${descriptor.command}.`)
+        }
+        await ref.source.cleanup(this.#adapterContext('cleanup'), descriptor)
+        if (ledgerId) await this.ledger?.done(ledgerId)
+      }, `delete ${entry.id}`)
+    }
+    entry.detail.meta = outcome.meta
+    this.trace.succeed(entry, at)
+    return { id: entry.id, at, meta: outcome.meta }
+  }
+
+  async reach(
+    checkpoint: string | CheckpointRef,
+    _options: ReachOptions = {},
+  ): Promise<Observation> {
+    this.#lookupCheckpoint(checkpoint)
+    throw new DyeConfigError('run.reach arrives in M2 step 4.')
+  }
+
+  #lookupSource(source: string | SourceRef): { ref: SourceRef; name?: string } {
+    if (typeof source !== 'string') {
+      if (!isSourceRef(source)) {
+        throw new DyeConfigError(
+          'run.put needs a source name from the flow, or a source such as kinesis.stream(...).',
+        )
+      }
+      return { ref: source }
+    }
+    const flow = this.#flow
+    if (!flow) {
+      throw new DyeConfigError(
+        `run.put("${source}") uses a name, but this run has no flow. Use dye.run(flow, ...), or pass a source such as kinesis.stream(...).`,
+      )
+    }
+    const ref = flow.sources[source]
+    if (!ref) {
+      const names = Object.keys(flow.sources)
+      throw new DyeConfigError(
+        `"${source}" isn't a source in flow "${flow.name}". Sources: ${names.join(', ') || 'none'}.`,
+      )
+    }
+    return { ref, name: source }
+  }
+
+  #lookupCheckpoint(checkpoint: string | CheckpointRef): { ref: CheckpointRef; name?: string } {
+    if (typeof checkpoint !== 'string') {
+      if (!isCheckpointRef(checkpoint)) {
+        throw new DyeConfigError(
+          'run.reach needs a checkpoint name from the flow, or a checkpoint such as dynamodb.table(name, { key }).',
+        )
+      }
+      return { ref: checkpoint }
+    }
+    const flow = this.#flow
+    if (!flow) {
+      throw new DyeConfigError(
+        `run.reach("${checkpoint}") uses a name, but this run has no flow. Use dye.run(flow, ...), or pass a checkpoint object.`,
+      )
+    }
+    const ref = flow.checkpoints[checkpoint]
+    if (!ref) {
+      const names = Object.keys(flow.checkpoints)
+      throw new DyeConfigError(
+        `"${checkpoint}" isn't a checkpoint in flow "${flow.name}". Checkpoints: ${names.join(', ') || 'none'}.`,
+      )
+    }
+    return { ref, name: checkpoint }
+  }
+
+  /** The ref's name or ARN in this environment. */
+  #nameOf(ref: SourceRef | CheckpointRef): string {
+    const name =
+      typeof ref.name === 'function'
+        ? ref.name({ environment: this.environment, vars: this.vars })
+        : ref.name
+    if (typeof name !== 'string' || name === '') {
+      throw new DyeConfigError(`A ${ref.service} name resolved to ${JSON.stringify(name)}.`)
+    }
+    return name
+  }
+
+  /** Resolves a ref's name in this environment, once per session (spec §4.4). */
+  #resolve(ref: SourceRef | CheckpointRef, name: string): Promise<Resolved> {
+    const cacheKey = `${ref.service}|${name}`
+    const cache = this.#adapters.resolved
+    let resolved = cache.get(cacheKey)
+    if (!resolved) {
+      // No run signal: other runs in the session share the result.
+      resolved = ref.adapter.resolve(this.#adapterContext('cleanup'), name)
+      cache.set(cacheKey, resolved)
+      resolved.catch(() => cache.delete(cacheKey))
+    }
+    return resolved
+  }
+
+  #evaluateKey<K>(key: KeyValue<K>): K {
+    if (typeof key !== 'function') return key
+    const context: KeyContext = {
+      environment: this.environment,
+      vars: this.vars,
+      dye: this.dye,
+      dyes: this.dyes,
+    }
+    return (key as (ctx: KeyContext) => K)(context)
+  }
+
+  #adapterContext(phase: 'body' | 'cleanup'): AdapterContext {
+    const allowed = this.#adapters.allowedAccounts
+    return {
+      environment: this.environment,
+      vars: this.vars,
+      awsConfig: this.aws.config,
+      account: this.#adapters.account,
+      partition: this.#adapters.partition,
+      guard: { assertArn: (arn) => assertArnAllowed(arn, allowed) },
+      log: this.log,
+      clock: this.#clock,
+      ...(phase === 'body' && this.#phase === 'body' ? { signal: this.signal } : {}),
+    }
+  }
+
   async step<T>(label: string, fn: () => Promise<T> | T): Promise<T> {
     const entry = this.trace.begin('step', label, label)
     try {
@@ -335,6 +552,13 @@ class RunContext implements Run {
   }
 }
 
+/** `arn:aws:kinesis:…:stream/orders-in` → `orders-in`; plain names stay as they are. */
+function shortName(name: string): string {
+  if (!name.startsWith('arn:')) return name
+  const resource = name.split(':').slice(5).join(':')
+  return resource.split('/').at(-1) || resource.split(':').at(-1) || name
+}
+
 function pathOf(url: string): string {
   try {
     const parsed = new URL(url)
@@ -379,12 +603,12 @@ function assertJson(value: unknown, fixture: string, path = 'data'): void {
  * Runs `fn` as one dye-test run: enforces the run timeout, always runs cleanup, and either returns
  * the result or throws the original error with the trace added to its message (spec §7.2).
  */
-export async function executeRun<T>(
-  init: RunInit,
-  fn: (run: Run) => Promise<T> | T,
+export async function executeRun<T, S extends SourceMap = NoRefs, C extends CheckpointMap = NoRefs>(
+  init: Omit<RunInit, 'flow'> & { flow?: Flow<S, C> },
+  fn: (run: Run<S, C>) => Promise<T> | T,
 ): Promise<RunResult<T>> {
   const clock = init.clock ?? systemClock
-  const run = new RunContext(init, clock)
+  const run = new RunContext(init as RunInit, clock)
   const startedAt = clock.now()
   const timeoutMs =
     init.timeout !== undefined ? parseDuration(init.timeout, 'timeout') : DEFAULTS.runTimeoutMs
@@ -401,7 +625,9 @@ export async function executeRun<T>(
     () => new Promise<never>(() => {}),
   )
   try {
-    value = await Promise.race([Promise.resolve().then(() => fn(run)), timer])
+    // The context checks names at runtime; the flow's types only narrow what callers may pass.
+    const typed = run as unknown as Run<S, C>
+    value = await Promise.race([Promise.resolve().then(() => fn(typed)), timer])
   } catch (error) {
     failure = { error }
   } finally {

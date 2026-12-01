@@ -1,4 +1,6 @@
 import type { HttpClientInit } from '../http/client'
+import type { AdapterSession } from './adapters'
+import { partitionOf } from './arn'
 import { explicitProfile, resolveEnvironment, selectEnvironment } from './config/environment'
 import { type LoadedConfig, loadConfig } from './config/load'
 import { readLocalOverrides, readLocalState } from './config/local'
@@ -17,6 +19,8 @@ export interface Session {
   info: EnvInfo
   owner: string
   log: Logger
+  /** Identity, ARN guard and resolution cache for adapters, shared by the session's runs. */
+  adapters: AdapterSession
 }
 
 export interface SessionRequest {
@@ -95,7 +99,15 @@ async function connect(
     accountId: connection.identity.account,
     localstack: environment.kind === 'localstack',
   }
-  return { loaded, environment, connection, info, owner, log }
+  const adapters: AdapterSession = {
+    account: connection.identity.account,
+    partition: partitionOf(connection.identity.arn),
+    // Emulators have no allowlist; their own account is the only one ARNs may name.
+    allowedAccounts:
+      environment.kind === 'aws' ? environment.allowedAccounts : [connection.identity.account],
+    resolved: new Map(),
+  }
+  return { loaded, environment, connection, info, owner, log, adapters }
 }
 
 /** `dye  env=staging  account=…  role=…  via=…  region=…` (spec §5.3). */

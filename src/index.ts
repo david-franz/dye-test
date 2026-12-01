@@ -8,6 +8,21 @@ import { createDye } from './core/dye'
 export const dye = createDye(awsConnector)
 
 export type {
+  CheckpointOptions,
+  CheckpointRef,
+  Decode,
+  KeyContext,
+  KeyValue,
+  Observation,
+  ObservationMatcher,
+  PutOptions,
+  PutResult,
+  ReachOptions,
+  RefContext,
+  RefName,
+  SourceRef,
+} from './core/adapters'
+export type {
   Fixture,
   FixtureContext,
   FixtureCreateContext,
@@ -39,7 +54,7 @@ export {
   DyeTapError,
   DyeTimeoutError,
 } from './core/errors'
-export type { Flow } from './core/flow'
+export type { CheckpointMap, Flow, SourceMap } from './core/flow'
 export { defineFlow } from './core/flow'
 export type { Matcher } from './core/match/matcher'
 export type { EnvInfo, Vars } from './core/ports'

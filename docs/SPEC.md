@@ -72,7 +72,7 @@ In priority order. Where two goals conflict, the earlier one wins.
 
 ### 1.4 Hard rules
 
-These are invariants. Each one needs an automated test (§18). Rules R3–R5 are also enforced at runtime by a middleware on every SDK client dye-test creates. The middleware only lets through an allowlist of commands per adapter and throws on anything else. The user's own `aws` escape-hatch steps aren't covered by that middleware, but the account guard still applies to them.
+These are invariants. Each one needs an automated test (§18). Rules R3–R5 are also enforced at runtime by a middleware on every SDK client dye-test creates. The middleware only lets through an allowlist of commands per service, optionally checking a command's input (for example, only queues named `dyetest-*`), and throws on anything else before a request is built. The user's own `aws` escape-hatch steps aren't covered by that middleware, but the account guard still applies to them.
 
 - **R1.** No AWS call other than `sts:GetCallerIdentity` before the account guard passes (§5.3).
 - **R2.** Never write to a resource in an account that isn't allowed.
@@ -440,6 +440,12 @@ interface RunOptions {
 }
 
 interface RunResult<T> { value: T; trace: Trace; report: RunReport }
+
+interface PutResult {
+  id: string                        // the trace entry's id
+  at: Timestamp                     // AWS time where the service gives one (Kinesis readback), else local
+  meta: Record<string, unknown>     // messageId, sequenceNumber, shardId, versionId, etag, ...
+}
 
 interface Run<S = SourceMap, C = CheckpointMap> {
   readonly id: string
@@ -1257,31 +1263,38 @@ When a run fails:
 interface AdapterContext {
   environment: EnvInfo
   vars: Vars
-  clientConfig: AwsClientConfig            // region, credentials, endpoint; allowlist middleware applied
+  awsConfig: AwsClientConfig               // the session's: region, credentials, endpoint
+  account: string                          // confirmed by the account guard
+  partition: string                        // from the caller identity's ARN
   guard: { assertArn(arn: string): void }
   log: Logger
-  signal: AbortSignal
+  clock: Clock
+  signal?: AbortSignal                     // the run's, while the test body runs; none in cleanup
 }
 
-interface SourceAdapter<O> {
+interface ServiceAdapter {
   service: string                          // 'kinesis'
   scheme: string                           // URI scheme
-  allowedCommands: string[]                // for the runtime middleware (§1.4)
-  put(ctx: AdapterContext, target: Resolved, payload: unknown, opts: O): Promise<PutOutcome>
+  resolve(ctx: AdapterContext, name: string): Promise<Resolved>   // name or ARN (§4.4); cached per session
+}
+interface Resolved { service: string; name: string; target: string; arn?: string; account: string; region: string; fifo: boolean }
+
+interface SourceAdapter extends ServiceAdapter {
+  put(ctx: AdapterContext, target: Resolved, input: PutInput): Promise<PutOutcome>
   cleanup?(ctx: AdapterContext, descriptor: CleanupDescriptor): Promise<void>   // also used by sweep
 }
-interface PutOutcome { at: Timestamp; meta: Record<string, unknown>; cleanup?: CleanupDescriptor }
+interface PutInput { payload: unknown; options: PutOptions; marker: string | false; dye: string }
+interface PutOutcome { at?: Timestamp; meta: Record<string, unknown>; cleanup?: CleanupDescriptor }  // at: default request midpoint
+interface CleanupDescriptor { service: string; command: string; input: Json }
 
-interface LookupAdapter<O> {
-  service: string; scheme: string; allowedCommands: string[]
-  lookup(ctx: AdapterContext, target: Resolved, query: O): Promise<
+interface LookupAdapter extends ServiceAdapter {
+  lookup(ctx: AdapterContext, target: Resolved, query: LookupQuery): Promise<
     | { found: true; observation: Observation }
-    | { found: false; state?: unknown }    // state feeds near-miss diagnostics
+    | { found: false; state?: string }     // state feeds near-miss diagnostics
   >
 }
 
-interface TapAdapter<O> {
-  service: string; scheme: string; allowedCommands: string[]
+interface TapAdapter<O> extends ServiceAdapter {
   identity(target: Resolved, opts: O): string          // taps with equal identity are shared
   open(ctx: TapHostContext, target: Resolved, opts: O): Promise<TapHandle>
   sweep?(ctx: AdapterContext, filter: SweepFilter): Promise<SweepResult>
@@ -1295,7 +1308,10 @@ interface TapHandle {
 }
 ```
 
-Adapters are registered by URI scheme, and the five built-in ones live in `dye-test/aws`. An adapter must follow the hard rules (§1.4) and needs integration tests against LocalStack.
+- **Refs:** the factories in `dye-test/aws` (`kinesis.stream(...)` and so on) return refs, which carry their adapter. So `dye-test` itself never loads the service clients; importing `dye-test/aws` does.
+- **Clients:** adapters get every SDK client from one factory, one client per session and service. It adds middleware to each: the allowlist (§1.4), `ExpectedBucketOwner` on every S3 call, and a debug log line per command.
+- **Registration:** adapters are registered by URI scheme, and the five built-in ones live in `dye-test/aws`.
+- **Rules:** an adapter must follow the hard rules (§1.4) and needs integration tests against LocalStack.
 
 ---
 
@@ -1451,7 +1467,7 @@ Each milestone ends with its exit check passing in CI.
 
 1. **SNS warm-up:** how long until a new SQS subscription reliably receives messages? Measure on real AWS in M3, then set `taps.warmup`.
 2. **Broker address:** does `DYE_TEST_BROKER`, set in global setup, reach Vitest (threads and forks pools) and Jest workers? If not, use Vitest `provide` plus a Jest-specific mechanism.
-3. **LocalStack 4.x fidelity:** message-body filter policies, FIFO topic subscriptions, `ListShards` filters.
+3. **LocalStack 4.x fidelity:** message-body filter policies, FIFO topic subscriptions, `ListShards` filters. **Found in M2:** LocalStack 4.14 accepts `ExpectedBucketOwner` but doesn't enforce it (a wrong owner gets 404 rather than 403), so the owner check is only proven on real AWS (M5).
 4. **Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.

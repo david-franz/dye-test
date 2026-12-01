@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { dyeDir } from './config/local'
-import { type Flow, isFlow } from './flow'
+import { type CheckpointMap, type Flow, isFlow, type SourceMap } from './flow'
 import type { EnvironmentConnector } from './ports'
 import { ensureReady, formatReadyResult } from './ready'
 import type { DyeSpec } from './run/ids'
@@ -21,8 +21,12 @@ export interface RunOptions {
 
 export interface Dye {
   /** Runs `fn` against a flow: its names are typed, and its taps open before fixtures. */
-  run<T>(flow: Flow, fn: (run: Run) => Promise<T> | T, options?: RunOptions): Promise<RunResult<T>>
-  /** Runs `fn` without a flow. */
+  run<S extends SourceMap, C extends CheckpointMap, T>(
+    flow: Flow<S, C>,
+    fn: (run: Run<S, C>) => Promise<T> | T,
+    options?: RunOptions,
+  ): Promise<RunResult<T>>
+  /** Runs `fn` without a flow: `put` and `reach` take objects from `dye-test/aws`. */
   run<T>(fn: (run: Run) => Promise<T> | T, options?: RunOptions): Promise<RunResult<T>>
 }
 
@@ -53,6 +57,8 @@ export function createDye(
         vars: session.environment.vars,
         apis: buildApis(config, session),
         awsConfig: session.connection.awsConfig,
+        adapterSession: session.adapters,
+        ...(flow ? { flow } : {}),
         ledgerDir: join(dyeDir(session.loaded.root), 'ledger'),
         log: session.log,
         ...(config.cleanupFailures ? { cleanupFailures: config.cleanupFailures } : {}),
