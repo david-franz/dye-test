@@ -1,6 +1,15 @@
 import { DyeGuardError } from '../core/errors'
 
-export type Service = 'sts' | 'kinesis' | 'sqs' | 'sns' | 's3' | 'dynamodb' | 'eventbridge' | 'logs'
+export type Service =
+  | 'sts'
+  | 'kinesis'
+  | 'sqs'
+  | 'sns'
+  | 's3'
+  | 'dynamodb'
+  | 'eventbridge'
+  | 'logs'
+  | 'lambda'
 
 /** Checks a command's input. Returns why the call would break a hard rule, or undefined. */
 export type InputRule = (input: Readonly<Record<string, unknown>>) => string | undefined
@@ -71,10 +80,19 @@ export const ALLOWLISTS: Readonly<Record<Service, Allowlist>> = {
   // bucket configuration (R4).
   s3: { PutObject: true, HeadObject: true, GetObject: true, DeleteObject: true, HeadBucket: true },
   dynamodb: { DescribeTable: true, PutItem: true, GetItem: true, DeleteItem: true },
-  // Sending events, and doctor's check that a bus exists (spec §13.3). Never bus configuration (R4).
-  eventbridge: { PutEvents: true, DescribeEventBus: true },
+  // Sending events, doctor's check that a bus exists (spec §13.3), and listing a bus's rules and
+  // their targets to find the logs that see its events (spec §9.9). Never bus configuration (R4).
+  eventbridge: {
+    PutEvents: true,
+    DescribeEventBus: true,
+    ListRules: true,
+    ListTargetsByRule: true,
+  },
   // Reading log groups, and doctor's check that one exists. Never writing logs or changing groups.
   logs: { FilterLogEvents: true, DescribeLogGroups: true },
+  // Only to find a consumer's log group (spec §9.9): which function reads a queue, and where it
+  // logs. Never invoking or changing a function.
+  lambda: { ListEventSourceMappings: true, GetFunctionConfiguration: true },
 }
 
 /**

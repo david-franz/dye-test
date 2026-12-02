@@ -135,7 +135,7 @@ steps:
     correlate: $.body.id
   - put: s3://bucket
     body: x
-  - reach: sqs://orders
+  - put: logs://app
   - call: inventory.getSku
   - reach: dynamodb://orders
     key: { id: "\${fixtures.nope.id}" }
@@ -158,7 +158,7 @@ assert:
       expect.stringMatching(/^9:5 steps\[0\]: unknown field "bogus"; a put step takes id, name,/),
       '10:12 steps[1].reach: ${steps.send.meta.messageId}: a reach or never target, correlate, filter or decode can only use vars, env, environment, run, dye and dyes, so its tap can open before the first fixture',
       '12:10 steps[2].put: an S3 put needs a key in the target: s3://<bucket>/<key>',
-      expect.stringMatching(/^14:12 steps\[3\]\.reach: an SQS queue can't be a checkpoint/),
+      "14:10 steps[3].put: a log group can't be a source: dye-test only reads logs",
       expect.stringMatching(
         /^15:11 steps\[4\]\.call: "inventory\.getSku" looks like an OpenAPI operation call .* arrives in 0\.2/,
       ),

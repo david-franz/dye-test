@@ -9,16 +9,19 @@ import {
   normalizeCorrelate,
   TapBuffer,
 } from './buffer'
+import { combineHandles, describeRoutes, fallbackCaveats, whyNotDirect } from './fallback'
 import { dyeElsewhere } from './near-miss'
 import type {
   DiagnoseQuery,
   SlotLease,
   TapAdapter,
   TapDiagnosis,
+  TapFallback,
   TapHandle,
   TapHint,
   TapHostContext,
   TapInfo,
+  TapObservation,
   TapService,
   TapSpec,
   WaitQuery,
@@ -43,6 +46,9 @@ interface TapState {
   buffer: TapBuffer
   /** The values last passed to `handle.watch`, joined, to call it only on a change. */
   watched: string
+  /** Watched through logs instead (spec §9.9). */
+  via?: string
+  caveats?: readonly string[]
 }
 
 interface Waiter {
@@ -117,12 +123,19 @@ export class TapHost implements TapService {
 
   async open(adapter: TapAdapter, spec: TapSpec): Promise<TapInfo> {
     if (this.#closed) throw new DyeTapError('The tap host is closed.')
-    if (adapter.creates && !this.#context.createTaps)
-      throw refuseCreate(adapter, spec, this.#context)
-    const identity = `${adapter.service}|${adapter.identity(spec.target, spec.options)}|${decodeKey(spec.options.decode)}`
+    // Direct, or through the consumers' logs when this tap can't open here (spec §9.9).
+    const direct = !adapter.logsOnly && (!adapter.creates || this.#context.createTaps)
+    if (!direct && !adapter.fallback) throw refuseCreate(adapter, spec, this.#context)
+    const identity = [
+      direct ? 'direct' : 'logs',
+      adapter.service,
+      adapter.identity(spec.target, spec.options),
+      decodeKey(spec.options.decode),
+      ...(spec.options.logs ?? []),
+    ].join('|')
     let pending = this.#taps.get(identity)
     if (!pending) {
-      pending = this.#create(adapter, spec)
+      pending = direct ? this.#create(adapter, spec) : this.#createFallback(adapter, spec)
       this.#taps.set(identity, pending)
       pending.catch(() => this.#taps.delete(identity))
     }
@@ -156,6 +169,68 @@ export class TapHost implements TapService {
     }
     this.#byId.set(id, state)
     if (this.#runs.size === 0) handle.pause()
+    return state
+  }
+
+  /** Watches a checkpoint through its consumers' logs, when its own tap can't open (spec §9.9). */
+  async #createFallback(adapter: TapAdapter, spec: TapSpec): Promise<TapState> {
+    const label = `${spec.service} ${spec.target.name}`
+    const find = adapter.fallback as NonNullable<TapAdapter['fallback']>
+    let fallback: TapFallback
+    try {
+      fallback = await find(this.#context, spec.target, spec.options)
+    } catch (error) {
+      throw new DyeTapError(
+        `Couldn't find the logs that see ${label} (${whyNotDirect(adapter)}): ${errorSummary(error, 3)}`,
+        { cause: error },
+      )
+    }
+    if (fallback.routes.length === 0) {
+      const unseen = fallback.unseen.length > 0 ? ` (not seen: ${fallback.unseen.join('; ')})` : ''
+      throw new DyeTapError(
+        `dye-test can't watch ${label} here: ${whyNotDirect(adapter)}, and it found no consumer whose logs see it${unseen}.`,
+        {
+          hint: `Name the log groups that see it with logs: on the checkpoint${adapter.creates ? ', or set createTaps: true on the environment' : ''}.`,
+        },
+      )
+    }
+    const id = `t${++this.#count}`
+    const buffer = new TapBuffer(this.#limits, () => this.#clock.now())
+    buffer.onAdd((entry, indexed) => {
+      if (indexed) this.#wake(id, entry)
+    })
+    const handles: TapHandle[] = []
+    try {
+      for (const route of fallback.routes) {
+        const sink = (observation: TapObservation) => {
+          buffer.add(observation)
+        }
+        handles.push(
+          await fallback.adapter.open(this.#context, route.target, fallback.options, sink),
+        )
+      }
+    } catch (error) {
+      await Promise.allSettled(handles.map((h) => h.release()))
+      throw new DyeTapError(`Couldn't open the logs that see ${label}: ${errorSummary(error, 3)}`, {
+        cause: error,
+      })
+    }
+    const via = describeRoutes(fallback)
+    const caveats = fallbackCaveats(fallback)
+    this.#context.log.warn(
+      `${label} is watched through ${via}, because ${whyNotDirect(adapter)}. Caveats: ${caveats.join('; ')}.`,
+    )
+    const state: TapState = {
+      id,
+      label: `${label} (via logs)`,
+      handle: combineHandles(handles),
+      buffer,
+      watched: '',
+      via,
+      caveats,
+    }
+    this.#byId.set(id, state)
+    if (this.#runs.size === 0) state.handle.pause()
     return state
   }
 
@@ -281,6 +356,8 @@ export class TapHost implements TapService {
       label: state.label,
       createdAt: state.handle.createdAt,
       coversFrom: state.handle.coversFrom(),
+      ...(state.via !== undefined ? { via: state.via } : {}),
+      ...(state.caveats !== undefined ? { caveats: state.caveats } : {}),
     }
   }
 

@@ -9,10 +9,11 @@ import {
 } from '../../../src/core/errors'
 import { defineFlow } from '../../../src/core/flow'
 import { executeRun, type RunInit } from '../../../src/core/run/run'
-import type { TapHost } from '../../../src/core/taps/host'
+import { TapHost } from '../../../src/core/taps/host'
+import type { TapAdapter } from '../../../src/core/taps/types'
 import { formatRun } from '../../../src/core/trace/format'
 import { FakeClock } from '../../helpers/fake-clock'
-import { fakeHost, fakeTap, tapRef } from '../../helpers/fake-tap'
+import { fakeHost, fakeTap, hostContext, tapRef } from '../../helpers/fake-tap'
 
 const init = (clock: FakeClock, taps: TapHost | undefined, extra: Partial<RunInit> = {}) =>
   ({
@@ -380,5 +381,172 @@ describe('run.tap', () => {
       clock.drive(executeRun(init(clock, fakeHost(clock)), (run) => run.tap(ref))),
     )
     expect(error.message).toContain('run.tap opens taps, and orders is a fake lookup')
+  })
+})
+
+describe('a checkpoint watched through logs', () => {
+  /**
+   * A topic whose tap would create resources, in a host where createTaps is off, so it falls back
+   * to a logs tap on two consumers' groups.
+   */
+  function fallingBack(clock: FakeClock) {
+    const host = new TapHost({
+      context: { ...hostContext(clock), createTaps: false },
+      claim: async () => ({ slot: 0, release: async () => {} }),
+      clock,
+    })
+    const logs = fakeTap(clock, { service: 'logs' })
+    const topic = fakeTap(clock)
+    const group = (name: string) => ({ ...target(name), service: 'logs' })
+    const adapter: TapAdapter = {
+      ...topic.adapter,
+      creates: 'a dyetest-* SQS queue subscribed to the topic',
+      fallback: async () => ({
+        adapter: logs.adapter,
+        routes: [
+          { target: group('/aws/lambda/reserve'), why: 'reserve subscribes to events' },
+          { target: group('/aws/lambda/notify'), why: 'notify subscribes to events' },
+        ],
+        options: { unwrap: 'sns' },
+        unseen: ['https subscriber https://hooks.example.com'],
+      }),
+    }
+    return { host, logs, topic, ref: tapRef(adapter, 'events') }
+  }
+  const target = (name: string) => ({
+    service: 'sns',
+    name,
+    target: name,
+    account: '111111111111',
+    region: 'us-east-1',
+    fifo: false,
+  })
+
+  it('finds the dye anywhere in a consumer’s line, says so, and marks the time approximate', async () => {
+    const clock = new FakeClock()
+    const { host, logs, topic, ref } = fallingBack(clock)
+    const { value, trace, report } = await clock.drive(
+      executeRun(init(clock, host), async (run) => {
+        await run.tap(ref)
+        // The consumer logged a message whose shape the checkpoint's correlate doesn't describe.
+        logs.later(300, { order: { id: run.dye } }, { key: 'm1' })
+        return run.reach(ref)
+      }),
+    )
+    expect(topic.calls.open).toBe(0)
+    expect(logs.calls.open).toBe(2)
+    const via =
+      'logs /aws/lambda/reserve (reserve subscribes to events), /aws/lambda/notify (notify subscribes to events)'
+    expect(value.meta.via).toBe(via)
+    expect(trace.get('events')).toMatchObject({ label: 'sns events (via logs)', detail: { via } })
+    expect(formatRun(report)).toMatch(/events +sns events \(via logs\) +~\+/)
+    expect(formatRun(report)).toContain(`via ${via}`)
+  })
+
+  it('only passes match for a line a consumer’s whole event was unwrapped from', async () => {
+    const clock = new FakeClock()
+    const { host, logs, ref } = fallingBack(clock)
+    const error = await failure(
+      clock.drive(
+        executeRun(init(clock, host), async (run) => {
+          await run.tap(ref)
+          // As the logs tap marks a line nothing could be unwrapped from.
+          logs.later(100, `reserved ${run.dye}`, { key: 'line', meta: { unwrapped: false } })
+          return run.reach(ref, { match: { body: { type: 'StockReserved' } }, within: '2s' })
+        }),
+      ),
+    )
+    expect(error).toBeInstanceOf(DyeTimeoutError)
+    expect(error.message).toContain(
+      "near miss: 1 message contained the dye but not `match`: a consumer logged the dye, but not its whole event, so `match` can't be checked through its logs",
+    )
+  })
+
+  it('treats never as inconclusive, unless the dye shows up', async () => {
+    const clock = new FakeClock()
+    const { host, logs, ref } = fallingBack(clock)
+    const quiet = await failure(
+      clock.drive(
+        executeRun(init(clock, host), async (run) => {
+          await run.tap(ref)
+          await run.never(ref, { within: '1s' })
+        }),
+      ),
+    )
+    expect(quiet).toBeInstanceOf(DyeTapError)
+    expect(quiet.message).toContain(
+      'is inconclusive: sns events (via logs) is watched through logs',
+    )
+    const seen = await failure(
+      clock.drive(
+        executeRun(init(clock, host), async (run) => {
+          await run.tap(ref)
+          logs.later(100, `alert ${run.dye}`, { key: 'alert' })
+          await run.never(ref, { within: '1s' })
+        }),
+      ),
+    )
+    expect(seen).toBeInstanceOf(DyeAssertionError)
+  })
+
+  it('fails clearly when no consumer whose logs see it is found', async () => {
+    const clock = new FakeClock()
+    const host = new TapHost({
+      context: { ...hostContext(clock), createTaps: false },
+      claim: async () => ({ slot: 0, release: async () => {} }),
+      clock,
+    })
+    const topic = fakeTap(clock)
+    const adapter: TapAdapter = {
+      ...topic.adapter,
+      creates: 'a dyetest-* SQS queue subscribed to the topic',
+      fallback: async () => ({
+        adapter: topic.adapter,
+        routes: [],
+        options: {},
+        unseen: ['queue fulfilment, which no Lambda reads'],
+      }),
+    }
+    const error = await failure(
+      clock.drive(executeRun(init(clock, host), (run) => run.tap(tapRef(adapter, 'events')))),
+    )
+    expect(error).toBeInstanceOf(DyeTapError)
+    expect(error.message).toContain(
+      "dye-test can't watch sns events here: createTaps is off, and it found no consumer whose logs see it (not seen: queue fulfilment, which no Lambda reads).",
+    )
+    expect(error.message).toContain(
+      'Name the log groups that see it with logs: on the checkpoint, or set createTaps: true on the environment.',
+    )
+  })
+
+  it('falls back for a tap that is only ever watched through logs, even with createTaps on', async () => {
+    const clock = new FakeClock()
+    const host = fakeHost(clock)
+    const logs = fakeTap(clock, { service: 'logs' })
+    const queue = fakeTap(clock, { service: 'sqs' })
+    const adapter: TapAdapter = {
+      ...queue.adapter,
+      logsOnly: "dye-test never reads an application's queue",
+      fallback: async () => ({
+        adapter: logs.adapter,
+        routes: [
+          {
+            target: { ...target('/aws/lambda/reserve'), service: 'logs' },
+            why: 'reserve reads it',
+          },
+        ],
+        options: { unwrap: 'sqs' },
+        unseen: [],
+      }),
+    }
+    const { value } = await clock.drive(
+      executeRun(init(clock, host), async (run) => {
+        await run.tap(tapRef(adapter, 'reservations'))
+        logs.later(100, { orderId: run.dye }, { key: 'm' })
+        return run.reach(tapRef(adapter, 'reservations'))
+      }),
+    )
+    expect(queue.calls.open).toBe(0)
+    expect(value.meta.via).toBe('logs /aws/lambda/reserve (reserve reads it)')
   })
 })

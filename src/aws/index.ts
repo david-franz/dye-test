@@ -4,6 +4,7 @@
 
 export type { DynamoDbCheckpointOptions } from './dynamodb'
 export { dynamodb } from './dynamodb'
+export type { EventBridgeCheckpointOptions } from './eventbridge'
 export { eventbridge } from './eventbridge'
 export type { KinesisCheckpointOptions } from './kinesis'
 export { kinesis } from './kinesis'
@@ -13,4 +14,5 @@ export type { S3CheckpointOptions } from './s3'
 export { s3 } from './s3'
 export type { SnsCheckpointOptions } from './sns'
 export { sns } from './sns'
+export type { SqsCheckpointOptions } from './sqs'
 export { sqs } from './sqs'

@@ -1,6 +1,8 @@
 import { EventBridgeClient, PutEventsCommand } from '@aws-sdk/client-eventbridge'
 import {
   type AdapterContext,
+  type CheckpointOptions,
+  type CheckpointRef,
   defineRef,
   type RefName,
   type SourceAdapter,
@@ -8,9 +10,11 @@ import {
 } from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError } from '../../core/errors'
+import { CONTAINS } from '../../core/taps/buffer'
 import { clientFor } from '../clients'
 import { checkPutOptions, sendOptions } from '../encode'
 import { arnFor, checkedArn, checkRefName, explainAwsError } from '../resources'
+import { eventbridgeTapAdapter } from './tap'
 
 /** `arn:aws:events:<region>:<account>:event-bus/<name>` → `<name>`. */
 function busName(resource: string): string {
@@ -108,18 +112,47 @@ export const eventbridgeAdapter: SourceAdapter = {
   },
 }
 
-export function eventbridgeClient(ctx: AdapterContext): EventBridgeClient {
+export function eventbridgeClient(
+  ctx: Pick<AdapterContext, 'awsConfig' | 'account' | 'log'>,
+): EventBridgeClient {
   return clientFor(ctx, 'eventbridge', (config) => new EventBridgeClient(config))
 }
 
-/** An EventBridge event bus, by name or ARN: a source (spec §7.3). `default` is the default bus. */
-function bus(name: RefName): SourceRef {
+/** An event bus as a checkpoint: seen through the logs of its rules' targets (spec §9.9). */
+export interface EventBridgeCheckpointOptions extends CheckpointOptions {
+  /** A path into the event's `detail` (`$.body.orderId`), or `contains` (the default). */
+  correlate?: string
+  /** The log groups that see its events, instead of the ones found from its rules. */
+  logs?: string | readonly string[]
+}
+
+/**
+ * An EventBridge event bus, by name or ARN: a source (spec §7.3), and with options also a
+ * checkpoint. `default` is the default bus.
+ */
+function bus(name: RefName): SourceRef
+function bus(name: RefName, options: EventBridgeCheckpointOptions): SourceRef & CheckpointRef
+function bus(name: RefName, options?: EventBridgeCheckpointOptions): SourceRef {
   checkRefName('eventbridge.bus', name)
-  return defineRef({
+  const base = {
     service: 'eventbridge',
     name,
     adapter: eventbridgeAdapter,
     source: eventbridgeAdapter,
+  }
+  if (!options) return defineRef(base)
+  const { correlate, logs, decode: _decode, ...rest } = options
+  return defineRef({
+    ...base,
+    checkpoint: {
+      kind: 'tap' as const,
+      adapter: eventbridgeTapAdapter,
+      correlate: correlate ?? CONTAINS,
+      options: {
+        ...rest,
+        ...(logs !== undefined ? { logs: typeof logs === 'string' ? [logs] : [...logs] } : {}),
+      },
+    },
   })
 }
 

@@ -1,12 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import { GetQueueUrlCommand, SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs'
-import { defineRef, type RefName, type SourceAdapter, type SourceRef } from '../../core/adapters'
+import {
+  type CheckpointOptions,
+  type CheckpointRef,
+  defineRef,
+  type RefName,
+  type SourceAdapter,
+  type SourceRef,
+} from '../../core/adapters'
 import { isArn } from '../../core/arn'
 import { DyeConfigError } from '../../core/errors'
+import { CONTAINS } from '../../core/taps/buffer'
 import { type Duration, formatDuration, parseDuration } from '../../core/time/duration'
 import { type ClientContext, clientFor } from '../clients'
 import { checkPutOptions, encodeText, messageAttributes, sendOptions } from '../encode'
 import { arnFor, checkedArn, checkRefName, explainAwsError } from '../resources'
+import { sqsTapAdapter } from './tap'
 
 export function sqsClient(ctx: ClientContext): SQSClient {
   return clientFor(ctx, 'sqs', (config) => new SQSClient(config))
@@ -102,13 +111,40 @@ function delaySeconds(delay: Duration): number {
   return ms / 1000
 }
 
+/** An SQS queue as a checkpoint: seen through the logs of the Lambdas that read it (spec §9.9). */
+export interface SqsCheckpointOptions extends CheckpointOptions {
+  /** A path into the message, or `contains` (the default): the dye anywhere in it. */
+  correlate?: string
+  /** The log groups that see it, when the Lambdas reading it can't be found. */
+  logs?: string | readonly string[]
+}
+
 /**
- * An SQS queue. Only a source: reading a queue would take messages from the service that
- * consumes it (spec §1.4 R3). Observe the next effect downstream instead.
+ * An SQS queue: a source, and with options also a checkpoint, which is only ever seen through the
+ * logs of the Lambdas that read it. dye-test never reads the queue itself: that would take
+ * messages from the service that consumes it (spec §1.4 R3).
  */
-function queue(name: RefName): SourceRef {
+function queue(name: RefName): SourceRef
+function queue(name: RefName, options: SqsCheckpointOptions): SourceRef & CheckpointRef
+function queue(name: RefName, options?: SqsCheckpointOptions): SourceRef {
   checkRefName('sqs.queue', name)
-  return defineRef({ service: 'sqs', name, adapter: sqsAdapter, source: sqsAdapter })
+  if (!options) return defineRef({ service: 'sqs', name, adapter: sqsAdapter, source: sqsAdapter })
+  const { correlate, logs, decode: _decode, ...rest } = options
+  return defineRef({
+    service: 'sqs',
+    name,
+    adapter: sqsAdapter,
+    source: sqsAdapter,
+    checkpoint: {
+      kind: 'tap' as const,
+      adapter: sqsTapAdapter,
+      correlate: correlate ?? CONTAINS,
+      options: {
+        ...rest,
+        ...(logs !== undefined ? { logs: typeof logs === 'string' ? [logs] : [...logs] } : {}),
+      },
+    },
+  })
 }
 
 export const sqs = { queue }

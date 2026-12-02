@@ -270,6 +270,8 @@ export interface TapCheckpoint {
     partitionKey?: KeyValue<string>
     /** SNS: filter the subscription to test messages (spec §9.3). */
     filter?: 'none' | 'dye-prefix'
+    /** Log groups to watch it through when its own tap can't open, overriding discovery. */
+    logs?: readonly string[]
   }
 }
 

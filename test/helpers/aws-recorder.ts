@@ -83,6 +83,9 @@ export function forbiddenReason(event: CommandEvent): string | undefined {
       ? undefined
       : 'R4: subscribes something other than a dye-test queue'
   }
+  if (service === 'lambda' && !/^(List|Get)/.test(command)) {
+    return 'R4: changes or invokes a function; dye-test only reads where one logs'
+  }
   if (
     service === 'eventbridge' &&
     /^(PutRule|DeleteRule|PutTargets|RemoveTargets)$/.test(command)

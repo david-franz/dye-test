@@ -140,7 +140,11 @@ describe('dye doctor', () => {
     expect(lines).toContain(`✓ dynamodb ${names.table}  DescribeTable (flow orders)`)
     expect(lines).toContain(`✓ sns ${names.topic}  GetTopicAttributes (flow orders)`)
     expect(lines).toContain(`✓ s3 ${names.bucket}  HeadBucket (flow orders)`)
-    expect(result.stdout).toContain('doctor: 7 passed, 1 failed')
+    // With createTaps on, the flow's SNS checkpoint is watched directly.
+    expect(lines).toContain(
+      `✓ watch sns ${names.topic}  directly, with a dyetest-* SQS queue subscribed to the topic (flow orders)`,
+    )
+    expect(result.stdout).toContain('doctor: 8 passed, 1 failed')
     expect(result.code, result.stderr).toBe(1)
   }, 60_000)
 

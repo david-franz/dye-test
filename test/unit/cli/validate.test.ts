@@ -58,7 +58,7 @@ describe('dye validate', () => {
     expect(out.code).toBe(2)
   })
 
-  it('takes EventBridge puts with source and detailType, and only as a source', async () => {
+  it('takes EventBridge puts with source and detailType, and buses and queues as checkpoints', async () => {
     const good = await dir.write(
       'bus.dye.yaml',
       [
@@ -83,14 +83,20 @@ describe('dye validate', () => {
         '  - put: eventbridge://orders-bus',
         '    subject: nope',
         '  - reach: eventbridge://orders-bus',
+        '    logs: /aws/lambda/fulfil',
+        '  - reach: sqs://reservations',
+        '    filter: dye-prefix',
         '',
       ].join('\n'),
     )
     const problems = io()
     await validate([bad], problems.io, {}, dir.path)
     expect(problems.code).toBe(2)
-    expect(problems.out.join('\n')).toContain('subject')
-    expect(problems.out.join('\n')).toContain('an EventBridge bus can only be a source for now')
+    const text = problems.out.join('\n')
+    expect(text).toContain("eventbridge:// puts don't take subject")
+    expect(text).toContain("sqs:// checkpoints don't take filter")
+    // Buses and queues are checkpoints, seen through their consumers' logs.
+    expect(text).not.toContain('steps[1]')
   })
 
   it("uses the config's scenarios globs, and checks flow names against its flows", async () => {

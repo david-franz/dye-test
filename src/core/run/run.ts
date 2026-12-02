@@ -36,7 +36,7 @@ import type { CheckpointMap, Flow, NoRefs, SourceMap } from '../flow'
 import { createLogger, type Logger } from '../log'
 import { show } from '../match/matcher'
 import type { EnvInfo, SharedLedgerStore, Vars } from '../ports'
-import { normalizeCorrelate } from '../taps/buffer'
+import { CONTAINS, normalizeCorrelate } from '../taps/buffer'
 import {
   collectMatches,
   describeMiss,
@@ -686,11 +686,14 @@ class RunContext implements Run {
       match: options.match ?? spec.options.match,
       count,
       deadline: this.#clock.now() + withinMs,
+      ...(info.via !== undefined ? { viaLogs: true } : {}),
     })
     entry.detail.matched = outcome.matched.length
     if (outcome.nearMisses.length > 0) entry.detail.nearMisses = outcome.nearMisses.length
+    if (info.via !== undefined) entry.detail.via = info.via
     if (!outcome.timedOut) {
       const observations = outcome.matched.slice(0, count)
+      if (info.via !== undefined) for (const o of observations) o.meta.via = info.via
       this.trace.succeed(entry, observations.at(-1)?.at)
       for (const o of observations) this.#observe('matched', o)
       return observations
@@ -764,6 +767,7 @@ class RunContext implements Run {
       match: options.match ?? spec.options.match,
       count: 1,
       deadline: this.#clock.now() + withinMs,
+      ...(info.via !== undefined ? { viaLogs: true } : {}),
     })
     const seen = outcome.matched[0]
     if (seen) {
@@ -786,6 +790,15 @@ class RunContext implements Run {
     if (stats.lastErrorAt !== undefined && stats.lastErrorAt >= from) {
       throw new DyeTapError(
         `never "${id}" is inconclusive: the tap on ${info.label} failed to read during the window (${stats.lastError ?? 'unknown error'}).`,
+      )
+    }
+    if (info.via !== undefined) {
+      // Seeing the dye in a consumer's logs proves it arrived; not seeing it proves nothing.
+      throw new DyeTapError(
+        `never "${id}" is inconclusive: ${info.label} is watched through ${info.via} here, and a line that isn't logged proves nothing.`,
+        {
+          hint: 'Allow createTaps on the environment to watch it directly, or check something downstream with reach instead.',
+        },
       )
     }
   }
@@ -922,6 +935,7 @@ class RunContext implements Run {
         correlate: spec.correlate,
         ...(spec.options.filter !== undefined ? { filter: spec.options.filter } : {}),
         ...(spec.options.decode !== undefined ? { decode: spec.options.decode } : {}),
+        ...(spec.options.logs !== undefined ? { logs: spec.options.logs } : {}),
       },
     })
     const key =
@@ -933,7 +947,8 @@ class RunContext implements Run {
       opened.tapId,
       key !== undefined ? { partitionKey: String(key) } : 'all',
     )
-    return { info, path, value }
+    // Through logs, a line carries the dye anywhere; `correlate` points into the message itself.
+    return { info, path: info.via !== undefined ? CONTAINS : path, value }
   }
 
   #state(): TapRunState {

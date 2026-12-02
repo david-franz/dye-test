@@ -94,6 +94,8 @@ const observeFields = {
   filter: z.enum(['none', 'dye-prefix']).optional(),
   interval: duration.optional(),
   timestampFrom: path.optional(),
+  // SNS, SQS, EventBridge: the log groups to watch it through, instead of the ones found.
+  logs: z.union([z.string().min(1), z.array(z.string().min(1))]).optional(),
 }
 
 const reachStep = z

@@ -115,14 +115,19 @@ export function fakeTap(
 
   const publish = (
     body: unknown,
-    extra: { key?: string; attributes?: Record<string, string>; atMs?: number } = {},
+    extra: {
+      key?: string
+      attributes?: Record<string, string>
+      atMs?: number
+      meta?: Record<string, unknown>
+    } = {},
   ): TapObservation => {
     const key = extra.key ?? `m${++count}`
     const observation: TapObservation = {
       key,
       body,
       attributes: extra.attributes ?? {},
-      meta: { messageId: key },
+      meta: { messageId: key, ...extra.meta },
       at: { ms: extra.atMs ?? clock.now(), clock: 'aws', precisionMs: 1, source: 'fake Timestamp' },
       observedAt: clock.now(),
       raw: body,

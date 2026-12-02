@@ -293,6 +293,17 @@ export function iamPolicyTemplate(accounts: readonly string[]): string {
         ['logs:FilterLogEvents', 'logs:DescribeLogGroups'],
         each((a) => `arn:aws:logs:*:${a}:log-group:*`),
       ),
+      // Finding the logs that see a topic, queue or bus when it can't be watched directly.
+      statement(
+        'FindConsumersLogs',
+        [
+          'lambda:ListEventSourceMappings',
+          'lambda:GetFunctionConfiguration',
+          'events:ListRules',
+          'events:ListTargetsByRule',
+        ],
+        '*',
+      ),
       statement(
         'S3',
         [

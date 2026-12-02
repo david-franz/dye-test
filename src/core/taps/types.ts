@@ -12,6 +12,13 @@ export interface TapOptions {
   correlate?: string
   /** How payloads become `body` (spec §7.4). A function keeps the tap out of the broker. */
   decode?: Decode
+  /**
+   * Logs taps watching in another tap's place: the kind of message to unwrap each line back to
+   * (spec §9.9).
+   */
+  unwrap?: 'sns' | 'sqs' | 'eventbridge'
+  /** Log groups to watch instead when this tap falls back to logs, overriding discovery. */
+  logs?: readonly string[]
 }
 
 /** A tap to open: the resolved resource and its options. Crosses the broker socket as JSON. */
@@ -148,6 +155,28 @@ export interface TapAdapter extends ServiceAdapter {
     sink: (observation: TapObservation) => void,
   ): Promise<TapHandle>
   sweep?(ctx: TapHostContext, filter: SweepFilter): Promise<SweepAction[]>
+  /**
+   * Why the resource itself is never read, for taps only ever watched through logs: an SQS queue,
+   * whose messages belong to the service that consumes it (R3).
+   */
+  readonly logsOnly?: string
+  /**
+   * The logs that see the same messages, for when this tap can't open: it would create resources
+   * where `createTaps` is off, or it's `logsOnly` (spec §9.9). Found with read-only calls.
+   */
+  fallback?(ctx: TapHostContext, target: Resolved, options: TapOptions): Promise<TapFallback>
+}
+
+/** How a tap that can't open is watched through logs instead (spec §9.9). */
+export interface TapFallback {
+  /** The logs tap adapter. */
+  adapter: TapAdapter
+  /** Log groups that see the same messages, and why each does: "subscriber of order-events". */
+  routes: { target: Resolved; why: string }[]
+  /** Options for the logs taps, such as what to unwrap each line back to. */
+  options: TapOptions
+  /** Consumers that can't be seen this way, such as an HTTPS subscriber. */
+  unseen: string[]
 }
 
 /** An open tap, as a run sees it. */
@@ -157,6 +186,13 @@ export interface TapInfo {
   label: string
   createdAt: number
   coversFrom: number
+  /**
+   * Set when the checkpoint is watched through logs instead (spec §9.9): which ones and why, e.g.
+   * `logs /aws/lambda/reserve-stock (subscriber of order-events)`.
+   */
+  via?: string
+  /** What watching through logs can't show, for the report and the first warning. */
+  caveats?: readonly string[]
 }
 
 export interface WaitQuery {

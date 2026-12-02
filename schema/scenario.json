@@ -439,6 +439,21 @@
                 "type": "string",
                 "pattern": "^\\$"
               },
+              "logs": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                ]
+              },
               "count": {
                 "anyOf": [
                   {
@@ -551,6 +566,21 @@
               "timestampFrom": {
                 "type": "string",
                 "pattern": "^\\$"
+              },
+              "logs": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                ]
               }
             },
             "required": [
@@ -1108,6 +1138,21 @@
                 "type": "string",
                 "pattern": "^\\$"
               },
+              "logs": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                ]
+              },
               "count": {
                 "anyOf": [
                   {
@@ -1220,6 +1265,21 @@
               "timestampFrom": {
                 "type": "string",
                 "pattern": "^\\$"
+              },
+              "logs": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                ]
               }
             },
             "required": [

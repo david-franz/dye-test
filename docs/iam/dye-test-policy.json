@@ -94,6 +94,17 @@
       "Resource": "arn:aws:logs:*:123456789012:log-group:*"
     },
     {
+      "Sid": "FindConsumersLogs",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:ListEventSourceMappings",
+        "lambda:GetFunctionConfiguration",
+        "events:ListRules",
+        "events:ListTargetsByRule"
+      ],
+      "Resource": "*"
+    },
+    {
       "Sid": "S3",
       "Effect": "Allow",
       "Action": [

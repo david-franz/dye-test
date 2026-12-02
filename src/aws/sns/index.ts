@@ -87,6 +87,8 @@ export interface SnsCheckpointOptions extends CheckpointOptions {
   correlate: string
   /** `dye-prefix` filters the tap's subscription to test messages (spec §9.3). */
   filter?: 'none' | 'dye-prefix'
+  /** Log groups to watch it through where createTaps is off, instead of the ones found. */
+  logs?: string | readonly string[]
 }
 
 /** An SNS topic: a source, and with `correlate` also a checkpoint (spec §7.3, §7.4). */
@@ -95,7 +97,7 @@ function topic(name: RefName, options: SnsCheckpointOptions): SourceRef & Checkp
 function topic(name: RefName, options?: SnsCheckpointOptions): SourceRef {
   checkRefName('sns.topic', name)
   if (!options) return defineRef({ service: 'sns', name, adapter: snsAdapter, source: snsAdapter })
-  const { correlate, filter, ...rest } = options
+  const { correlate, filter, logs, ...rest } = options
   if (typeof correlate !== 'string' || correlate === '') {
     throw new DyeConfigError('An sns.topic checkpoint needs correlate, e.g. "$.body.orderId".')
   }
@@ -108,7 +110,11 @@ function topic(name: RefName, options?: SnsCheckpointOptions): SourceRef {
       kind: 'tap' as const,
       adapter: snsTapAdapter,
       correlate,
-      options: { ...rest, ...(filter !== undefined ? { filter } : {}) },
+      options: {
+        ...rest,
+        ...(filter !== undefined ? { filter } : {}),
+        ...(logs !== undefined ? { logs: typeof logs === 'string' ? [logs] : [...logs] } : {}),
+      },
     },
   })
 }

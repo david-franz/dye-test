@@ -32,6 +32,13 @@ import {
   waitUntilStreamExists,
 } from '@aws-sdk/client-kinesis'
 import {
+  CreateEventSourceMappingCommand,
+  CreateFunctionCommand,
+  DeleteEventSourceMappingCommand,
+  DeleteFunctionCommand,
+  LambdaClient,
+} from '@aws-sdk/client-lambda'
+import {
   CreateBucketCommand,
   DeleteBucketCommand,
   DeleteObjectsCommand,
@@ -76,6 +83,43 @@ export const plain = {
   dynamodb: new DynamoDBClient(config),
   eventbridge: new EventBridgeClient(config),
   logs: new CloudWatchLogsClient(config),
+  lambda: new LambdaClient(config),
+}
+
+/** A zip holding one file, stored uncompressed: enough for LocalStack to accept a function. */
+function zipOf(name: string, content: string): Uint8Array {
+  const data = Buffer.from(content)
+  const file = Buffer.from(name)
+  let crc = 0xffffffff
+  for (const byte of data) {
+    crc ^= byte
+    for (let k = 0; k < 8; k++) crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1
+  }
+  crc = (crc ^ 0xffffffff) >>> 0
+  const local = Buffer.alloc(30)
+  local.writeUInt32LE(0x04034b50, 0)
+  local.writeUInt16LE(10, 4)
+  local.writeUInt32LE(crc, 14)
+  local.writeUInt32LE(data.length, 18)
+  local.writeUInt32LE(data.length, 22)
+  local.writeUInt16LE(file.length, 26)
+  const central = Buffer.alloc(46)
+  central.writeUInt32LE(0x02014b50, 0)
+  central.writeUInt16LE(10, 4)
+  central.writeUInt16LE(10, 6)
+  central.writeUInt32LE(crc, 16)
+  central.writeUInt32LE(data.length, 20)
+  central.writeUInt32LE(data.length, 24)
+  central.writeUInt16LE(file.length, 28)
+  const head = Buffer.concat([local, file, data])
+  const dir = Buffer.concat([central, file])
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(1, 8)
+  end.writeUInt16LE(1, 10)
+  end.writeUInt32LE(dir.length, 12)
+  end.writeUInt32LE(head.length, 16)
+  return Buffer.concat([head, dir, end])
 }
 
 export interface Queue {
@@ -140,11 +184,60 @@ export function localstackResources(label: string) {
       )
     },
 
+    /**
+     * A Lambda function that never runs (LocalStack has no Docker for it here), with its log group.
+     * `write` logs lines as the function would. `logGroup` sets a custom group, as LoggingConfig does.
+     */
+    async lambda(
+      name: string,
+      options: { logGroup?: boolean } = {},
+    ): Promise<{
+      name: string
+      arn: string
+      logGroup: string
+      write(...lines: string[]): Promise<void>
+    }> {
+      const full = `${prefix}-${name}`
+      const group = options.logGroup ? `/custom/${full}` : `/aws/lambda/${full}`
+      const { FunctionArn = '' } = await plain.lambda.send(
+        new CreateFunctionCommand({
+          FunctionName: full,
+          Runtime: 'nodejs22.x',
+          Handler: 'index.handler',
+          Role: `arn:aws:iam::${LOCALSTACK_ACCOUNT}:role/it`,
+          Code: { ZipFile: zipOf('index.js', 'exports.handler = async () => {}') },
+          ...(options.logGroup ? { LoggingConfig: { LogFormat: 'JSON', LogGroup: group } } : {}),
+        }),
+      )
+      undo.push(() => plain.lambda.send(new DeleteFunctionCommand({ FunctionName: full })))
+      const logs = await this.logGroup(group, { exact: true })
+      return { name: full, arn: FunctionArn, logGroup: group, write: logs.write }
+    },
+
+    /** Feeds a queue to a function, as an event source mapping. */
+    async feed(queue: Queue, functionName: string): Promise<void> {
+      const { UUID } = await plain.lambda.send(
+        new CreateEventSourceMappingCommand({
+          FunctionName: functionName,
+          EventSourceArn: queue.arn,
+        }),
+      )
+      undo.push(() => plain.lambda.send(new DeleteEventSourceMappingCommand({ UUID })))
+    },
+
+    /** Subscribes a Lambda function to a topic. */
+    async subscribeLambda(topicArn: string, functionArn: string): Promise<void> {
+      await plain.sns.send(
+        new SubscribeCommand({ TopicArn: topicArn, Protocol: 'lambda', Endpoint: functionArn }),
+      )
+    },
+
     /** A log group with one stream; `write` logs lines to it now, as a service would. */
     async logGroup(
       name: string,
+      options: { exact?: boolean } = {},
     ): Promise<{ name: string; write(...lines: string[]): Promise<void> }> {
-      const full = `/${prefix}/${name}`
+      const full = options.exact ? name : `/${prefix}/${name}`
       await plain.logs.send(new CreateLogGroupCommand({ logGroupName: full }))
       await plain.logs.send(
         new CreateLogStreamCommand({ logGroupName: full, logStreamName: 'app' }),
@@ -172,6 +265,15 @@ export function localstackResources(label: string) {
       )
       undo.push(() => plain.eventbridge.send(new DeleteEventBusCommand({ Name: full })))
       return { name: full, arn: EventBusArn }
+    },
+
+    /** A rule on a bus that sends matching events to a function. */
+    async ruleToLambda(
+      bus: string,
+      pattern: Record<string, unknown>,
+      functionArn: string,
+    ): Promise<string> {
+      return this.rule(bus, pattern, { name: '', url: '', arn: functionArn })
     },
 
     /** A rule on a bus that copies matching events to a queue, as an application's rule might. */

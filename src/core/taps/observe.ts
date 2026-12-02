@@ -76,6 +76,11 @@ export interface MatchQuery {
   /** Stop after this many matching observations. */
   count: number
   deadline: number
+  /**
+   * Watched through logs (spec §9.9): `match` only passes for a line a consumer's whole event was
+   * unwrapped from, since any other line doesn't hold the message.
+   */
+  viaLogs?: boolean
 }
 
 export interface MatchOutcome {
@@ -106,7 +111,10 @@ export async function collectMatches(state: TapRunState, query: MatchQuery): Pro
     cursor = result.cursor
     for (const item of result.items) {
       const observation = toObservation(query.checkpoint, item)
-      const problem = mismatch(query.match, observation)
+      const problem =
+        query.viaLogs && query.match !== undefined && observation.meta.unwrapped === false
+          ? "a consumer logged the dye, but not its whole event, so `match` can't be checked through its logs"
+          : mismatch(query.match, observation)
       if (problem) nearMisses.push({ observation, problem })
       else matched.push(observation)
     }

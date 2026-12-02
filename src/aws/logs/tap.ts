@@ -11,6 +11,7 @@ import type {
 import { explainAwsError } from '../resources'
 import { logsAdapter, logsClient } from './index'
 import { filterPattern, parseLogLine } from './parse'
+import { type UnwrapKind, unwrap } from './unwrap'
 
 /**
  * Lines can reach CloudWatch Logs a while after their timestamp, so each poll reads back this far
@@ -22,6 +23,34 @@ const MAX_PAGES = 5
 const MAX_BACKOFF_MS = 30_000
 /** Event ids remembered, to drop lines an overlapping read returns again. */
 const SEEN_MAX = 20_000
+
+/**
+ * A log line watched in another tap's place (spec §9.9): one observation per message unwrapped from
+ * it, keyed by the message's own id so two consumers logging one message count as a duplicate. A
+ * line nothing unwraps from stays as it is, marked `unwrapped: false`.
+ */
+export function toObservations(
+  group: string,
+  event: FilteredLogEvent,
+  observedAt: number,
+  kind: UnwrapKind | undefined,
+): TapObservation[] {
+  const line = toObservation(group, event, observedAt)
+  if (!kind) return [line]
+  const messages = unwrap(kind, line.body)
+  if (messages.length === 0) return [{ ...line, meta: { ...line.meta, unwrapped: false } }]
+  return messages.map((message, index) => ({
+    ...line,
+    key: message.id ? `message|${message.id}` : `${line.key}#${index}`,
+    body: message.body,
+    attributes: message.attributes,
+    meta: {
+      ...line.meta,
+      unwrapped: message.layers.join(' > '),
+      ...(message.id ? { messageId: message.id } : {}),
+    },
+  }))
+}
 
 export function toObservation(
   group: string,
@@ -65,6 +94,7 @@ class LogsTap implements TapHandle {
   readonly #opened: number
   readonly #group: string
   readonly #target: string
+  readonly #unwrap: UnwrapKind | undefined
   readonly #stats: TapStats = { received: 0, throttles: 0, errors: 0 }
   readonly #seen = new Set<string>()
   #watched: readonly string[] = []
@@ -81,12 +111,14 @@ class LogsTap implements TapHandle {
   constructor(
     readonly ctx: TapHostContext,
     target: Resolved,
+    unwrapKind: UnwrapKind | undefined,
     private readonly sink: (observation: TapObservation) => void,
   ) {
     this.createdAt = ctx.clock.now()
     this.#opened = ctx.since()
     this.#group = target.name
     this.#target = target.target
+    this.#unwrap = unwrapKind
   }
 
   start(): void {
@@ -212,7 +244,9 @@ class LogsTap implements TapHandle {
         if (this.#seen.has(id)) continue
         this.#remember(id)
         this.#stats.received++
-        this.sink(toObservation(this.#group, event, now))
+        for (const observation of toObservations(this.#group, event, now, this.#unwrap)) {
+          this.sink(observation)
+        }
       }
       token = out.nextToken
       if (!token) return undefined
@@ -252,12 +286,13 @@ export const logsTapAdapter: TapAdapter = {
   scheme: 'logs',
   resolve: (ctx, name) => logsAdapter.resolve(ctx, name),
 
-  identity(target: Resolved) {
-    return target.arn ?? target.target
+  // Lines unwrapped for another tap are different observations from the same lines as logged.
+  identity(target: Resolved, options) {
+    return `${target.arn ?? target.target}|${options.unwrap ?? 'lines'}`
   },
 
-  async open(ctx, target, _options, sink) {
-    const tap = new LogsTap(ctx, target, sink)
+  async open(ctx, target, options, sink) {
+    const tap = new LogsTap(ctx, target, options.unwrap, sink)
     tap.start()
     return tap
   },

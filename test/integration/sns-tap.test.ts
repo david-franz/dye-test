@@ -78,7 +78,7 @@ const failure = async (promise: Promise<unknown>) =>
   (await promise.catch((e: unknown) => e)) as Error
 
 describe('an environment without createTaps', () => {
-  it('sends to the topic, but refuses to create a tap on it, and creates nothing', async () => {
+  it('sends to the topic, but creates no tap on it, and creates nothing', async () => {
     const tapQueues = async () =>
       (await plain.sqs.send(new ListQueuesCommand({ QueueNamePrefix: `dyetest-${owner}-` })))
         .QueueUrls ?? []
@@ -94,9 +94,10 @@ describe('an environment without createTaps', () => {
         { env: 'shared' },
       ),
     )
+    // It looks for subscribers' logs instead; the topic's only subscriber is a queue no Lambda reads.
     expect(error).toBeInstanceOf(DyeTapError)
     expect(error.message).toContain(
-      `Watching sns ${events.name} needs a dyetest-* SQS queue subscribed to the topic, and dye-test doesn't create anything in environment "shared" (createTaps is off).`,
+      `dye-test can't watch sns ${events.name} here: createTaps is off, and it found no consumer whose logs see it (not seen: queue ${appQueue.name}, which no Lambda reads`,
     )
     expect(await tapQueues()).toEqual(before)
     expect(await subscriptions(events.arn)).toHaveLength(subscribed)

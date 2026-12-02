@@ -142,9 +142,10 @@ function tapFor(step: StepSpec, scope: Scope): { key: string; ref: CheckpointRef
   const f = step.fields
   const target = interpolateString(String(f[step.kind]), scope)
   const parsed = parseTarget(target)
-  if (parsed?.scheme !== 'sns') return undefined
+  if (parsed?.scheme !== 'sns' && parsed?.scheme !== 'eventbridge') return undefined
   const fields = {
     correlate: interpolate(f.correlate, scope) as string | undefined,
+    ...(f.logs !== undefined ? { logs: interpolate(f.logs, scope) as string | string[] } : {}),
     ...(f.filter !== undefined
       ? { filter: interpolate(f.filter, scope) as 'none' | 'dye-prefix' }
       : {}),

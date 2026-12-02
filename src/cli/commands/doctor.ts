@@ -1,16 +1,23 @@
 import { relative } from 'node:path'
 import { checkResource, type ProbeOwner, probeTapQueue } from '../../aws/check'
-import { type CheckpointRef, createAdapterContext, type SourceRef } from '../../core/adapters'
+import { checkpointFor } from '../../aws/targets'
+import {
+  type CheckpointRef,
+  createAdapterContext,
+  type SourceRef,
+  type TapCheckpoint,
+} from '../../core/adapters'
 import { DyeNotReadyError } from '../../core/errors'
 import { formatReadyResult, readinessSkipped, runReadiness } from '../../core/ready'
 import { buildApis, formatBanner, type Session, type SessionCache } from '../../core/session'
 import { hostTag } from '../../core/taps/paths'
+import { tapHostContext } from '../../core/taps/session'
 import { systemClock } from '../../core/time/clock'
 import { parseTarget, type Scheme } from '../../core/uri'
 import { sessionFlows } from '../../yaml/interpret'
 import { type LoadedScenario, loadScenarioFile } from '../../yaml/load'
 import { checkFlowNames, findScenarioFiles } from '../../yaml/scenarios'
-import { interpolateString, referencesIn, type Scope } from '../../yaml/template'
+import { interpolate, interpolateString, referencesIn, type Scope } from '../../yaml/template'
 import type { CliIo } from '../io'
 import { type GlobalOptions, sessionRequest } from './env'
 
@@ -83,8 +90,24 @@ export async function doctorCommand(
     if (!use.from.includes(from)) use.from.push(from)
     uses.set(key, use)
   }
-  for (const line of await flowResources(session, add)) print(line)
-  for (const line of await scenarioResources(session, paths, deps.cwd ?? process.cwd(), env, add)) {
+  const watched = new Map<string, Watched>()
+  const watch = (ref: CheckpointRef, name: string, from: string) => {
+    const tap = ref.checkpoint
+    if (tap.kind !== 'tap' || !(tap.adapter.creates || tap.adapter.logsOnly)) return
+    const key = `${ref.service}|${name}|${(tap.options.logs ?? []).join(',')}`
+    const entry = watched.get(key) ?? { ref, tap, name, from: [] }
+    if (!entry.from.includes(from)) entry.from.push(from)
+    watched.set(key, entry)
+  }
+  for (const line of await flowResources(session, add, watch)) print(line)
+  for (const line of await scenarioResources(
+    session,
+    paths,
+    deps.cwd ?? process.cwd(),
+    env,
+    add,
+    watch,
+  )) {
     print(line)
   }
   const ctx = adapterContext(session)
@@ -101,6 +124,7 @@ export async function doctorCommand(
     }),
   )
   for (const line of checked) print(line)
+  for (const line of await checkRoutes(session, [...watched.values()])) print(line)
 
   if (options.probeTaps && !session.environment.createTaps) {
     print({
@@ -207,10 +231,65 @@ async function checkApis(session: Session, deps: DoctorDeps): Promise<DoctorLine
   )
 }
 
+/** A checkpoint that needs a tap of its own, or is watched through logs, and where it's used. */
+interface Watched {
+  ref: CheckpointRef
+  tap: TapCheckpoint
+  name: string
+  from: string[]
+}
+
+type Watch = (ref: CheckpointRef, name: string, from: string) => void
+
+/**
+ * How each checkpoint that needs a tap would be watched (spec §13.3): directly, or through which
+ * consumers' logs, found with the same read-only calls a run makes. Nothing is created.
+ */
+async function checkRoutes(session: Session, watched: readonly Watched[]): Promise<DoctorLine[]> {
+  const ctx = {
+    ...tapHostContext(session, systemClock),
+    since: () => Date.now(),
+    claim: async (): Promise<never> => {
+      throw new Error("doctor doesn't open taps")
+    },
+  }
+  return Promise.all(
+    watched.map(async ({ tap, name, from, ref }): Promise<DoctorLine> => {
+      const what = `watch ${ref.service} ${name}`
+      const where = `(${from.join(', ')})`
+      const { adapter } = tap
+      if (!adapter.logsOnly && (!adapter.creates || session.environment.createTaps)) {
+        return { status: 'ok', what, detail: `directly, with ${adapter.creates} ${where}` }
+      }
+      try {
+        const target = await adapter.resolve(ctx, name)
+        const fallback = await (adapter.fallback as NonNullable<typeof adapter.fallback>)(
+          ctx,
+          target,
+          { correlate: tap.correlate, ...(tap.options.logs ? { logs: tap.options.logs } : {}) },
+        )
+        const unseen = fallback.unseen.length > 0 ? `; not seen: ${fallback.unseen.join('; ')}` : ''
+        if (fallback.routes.length === 0) {
+          return {
+            status: 'failed',
+            what,
+            detail: `no consumer whose logs see it was found${unseen}; name the log groups with logs: ${where}`,
+          }
+        }
+        const routes = fallback.routes.map((r) => `${r.target.name} (${r.why})`).join(', ')
+        return { status: 'ok', what, detail: `through logs ${routes}${unseen} ${where}` }
+      } catch (error) {
+        return { status: 'failed', what, detail: `${firstLine(error)} ${where}` }
+      }
+    }),
+  )
+}
+
 /** Every source and checkpoint in the config's flows. */
 async function flowResources(
   session: Session,
   add: (scheme: Scheme, name: string, from: string) => void,
+  watch: Watch,
 ): Promise<DoctorLine[]> {
   let flows: Awaited<ReturnType<typeof sessionFlows>>
   try {
@@ -221,14 +300,19 @@ async function flowResources(
   const lines: DoctorLine[] = []
   const refContext = { environment: session.info, vars: session.environment.vars }
   for (const flow of flows.values()) {
-    const refs: [string, SourceRef | CheckpointRef][] = [
-      ...Object.entries(flow.sources),
-      ...Object.entries(flow.checkpoints),
+    const refs: [string, SourceRef | CheckpointRef, boolean][] = [
+      ...Object.entries(flow.sources).map(
+        ([k, r]) => [k, r, false] as [string, SourceRef, boolean],
+      ),
+      ...Object.entries(flow.checkpoints).map(
+        ([k, r]) => [k, r, true] as [string, CheckpointRef, boolean],
+      ),
     ]
-    for (const [key, ref] of refs) {
+    for (const [key, ref, isCheckpoint] of refs) {
       try {
         const name = typeof ref.name === 'function' ? ref.name(refContext) : ref.name
         add(ref.adapter.scheme as Scheme, name, `flow ${flow.name}`)
+        if (isCheckpoint) watch(ref as CheckpointRef, name, `flow ${flow.name}`)
       } catch (error) {
         lines.push({
           status: 'failed',
@@ -251,6 +335,7 @@ async function scenarioResources(
   cwd: string,
   env: NodeJS.ProcessEnv,
   add: (scheme: Scheme, name: string, from: string) => void,
+  watch: Watch,
 ): Promise<DoctorLine[]> {
   if (paths.length === 0) return []
   const files = await findScenarioFiles(paths, { cwd })
@@ -286,7 +371,7 @@ async function scenarioResources(
       })
       continue
     }
-    lines.push(...scenarioTargets(session, scenario, shown, env, add))
+    lines.push(...scenarioTargets(session, scenario, shown, env, add, watch))
   }
   return lines
 }
@@ -297,6 +382,7 @@ function scenarioTargets(
   shown: string,
   env: NodeJS.ProcessEnv,
   add: (scheme: Scheme, name: string, from: string) => void,
+  watch: Watch,
 ): DoctorLine[] {
   const lines: DoctorLine[] = []
   const scope: Scope = {
@@ -330,6 +416,14 @@ function scenarioTargets(
       const parsed = parseTarget(interpolateString(raw, scope))
       // A flow name: the flow's own resources are checked already.
       if (parsed) add(parsed.scheme, parsed.name, where)
+      if (parsed && step.kind !== 'put' && ['sns', 'sqs', 'eventbridge'].includes(parsed.scheme)) {
+        const logs = interpolate(step.fields.logs, scope) as string | string[] | undefined
+        const ref = checkpointFor(parsed, {
+          correlate: String(step.fields.correlate ?? 'contains'),
+          ...(logs !== undefined ? { logs } : {}),
+        })
+        watch(ref, parsed.name, where)
+      }
     } catch (error) {
       lines.push({ status: 'failed', what: raw, detail: `${firstLine(error)} (${where})` })
     }

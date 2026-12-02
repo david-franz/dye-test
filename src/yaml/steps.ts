@@ -141,7 +141,7 @@ function checkpoint(
   return {
     checkpoint: checkpointFor(
       parsed,
-      pick(env, f, ['correlate', 'filter', 'decode', 'key', 'timestampFrom']),
+      pick(env, f, ['correlate', 'filter', 'decode', 'key', 'timestampFrom', 'logs']),
     ),
     options: common,
   }

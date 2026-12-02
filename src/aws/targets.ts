@@ -40,6 +40,8 @@ export interface CheckpointFields {
   /** DynamoDB: the item's key. S3: the object key, when the target has none. */
   key?: unknown
   timestampFrom?: string
+  /** SNS, SQS, EventBridge: the log groups to watch it through, instead of the ones found. */
+  logs?: string | string[]
 }
 
 export function checkpointFor(target: ParsedTarget, fields: CheckpointFields): CheckpointRef {
@@ -54,6 +56,7 @@ export function checkpointFor(target: ParsedTarget, fields: CheckpointFields): C
       return sns.topic(target.name, {
         correlate: required(fields.correlate, target),
         ...(fields.filter !== undefined ? { filter: fields.filter } : {}),
+        ...(fields.logs !== undefined ? { logs: fields.logs } : {}),
         ...decode,
       })
     case 's3': {
@@ -72,12 +75,17 @@ export function checkpointFor(target: ParsedTarget, fields: CheckpointFields): C
         ...(fields.timestampFrom !== undefined ? { timestampFrom: fields.timestampFrom } : {}),
       })
     }
+    // Never read directly (R3): seen through the logs of the Lambdas that read the queue.
     case 'sqs':
-      throw new DyeConfigError(
-        `sqs://${target.name} can't be a checkpoint: reading a queue would take messages from the service that consumes it (spec §1.4, R3).`,
-      )
+      return sqs.queue(target.name, {
+        ...(fields.correlate !== undefined ? { correlate: fields.correlate } : {}),
+        ...(fields.logs !== undefined ? { logs: fields.logs } : {}),
+      })
     case 'eventbridge':
-      throw new DyeConfigError(`eventbridge://${target.name} can only be a source for now.`)
+      return eventbridge.bus(target.name, {
+        ...(fields.correlate !== undefined ? { correlate: fields.correlate } : {}),
+        ...(fields.logs !== undefined ? { logs: fields.logs } : {}),
+      })
     case 'logs':
       return logs.group(target.name, {
         ...(fields.correlate !== undefined ? { correlate: fields.correlate } : {}),
@@ -87,7 +95,7 @@ export function checkpointFor(target: ParsedTarget, fields: CheckpointFields): C
 
 /** Whether a checkpoint target is read by a tap, which must open before the run acts (spec §7.5). */
 export function isTapTarget(target: ParsedTarget): boolean {
-  return target.scheme === 'sns' || target.scheme === 'kinesis' || target.scheme === 'logs'
+  return target.scheme !== 's3' && target.scheme !== 'dynamodb'
 }
 
 function required(correlate: string | undefined, target: ParsedTarget): string {

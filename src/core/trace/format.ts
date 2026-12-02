@@ -70,7 +70,8 @@ export function formatRun(summary: RunSummary, options: { color?: boolean } = {}
       lines.push(`${head}${c.dim(note)}`.trimEnd())
     } else if (entry.status === 'ok' && entry.at) {
       const relative = entry.at.ms - reference.ms
-      const approx = entry.at.clock !== reference.clock ? '~' : ''
+      // Seen through a consumer's logs (spec §9.9): the time is when it logged, not when it passed.
+      const approx = entry.at.clock !== reference.clock || entry.detail.via !== undefined ? '~' : ''
       // formatDuration already gives negative offsets their sign: -638ms, not +-638ms.
       const sign = relative < 0 ? '' : '+'
       const parts = [`${approx}${sign}${formatDuration(relative)}`.padEnd(8)]
@@ -80,6 +81,8 @@ export function formatRun(summary: RunSummary, options: { color?: boolean } = {}
         parts.push(c.dim(`±${formatDuration(entry.at.precisionMs)}`))
       }
       lines.push(`${head}${parts.join(' ')}`.trimEnd())
+      if (typeof entry.detail.via === 'string')
+        lines.push(`${indent}${c.dim(`via ${entry.detail.via}`)}`)
     } else if (entry.status === 'running') {
       lines.push(`${head}${c.yellow('still running')}`.trimEnd())
     } else {

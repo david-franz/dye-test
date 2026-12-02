@@ -121,9 +121,10 @@ const PUT_FIELDS: Record<string, readonly Scheme[]> = {
 
 /** Reach and never fields that only some checkpoints take (spec §7.4, §7.5). */
 const OBSERVE_FIELDS: Record<string, readonly Scheme[]> = {
-  correlate: ['sns', 'kinesis', 'logs'],
-  equals: ['sns', 'kinesis', 'logs'],
-  count: ['sns', 'kinesis', 'logs'],
+  correlate: ['sns', 'kinesis', 'logs', 'sqs', 'eventbridge'],
+  equals: ['sns', 'kinesis', 'logs', 'sqs', 'eventbridge'],
+  count: ['sns', 'kinesis', 'logs', 'sqs', 'eventbridge'],
+  logs: ['sns', 'sqs', 'eventbridge'],
   filter: ['sns'],
   partitionKey: ['kinesis'],
   decode: ['sns', 'kinesis', 's3'],
@@ -583,18 +584,6 @@ function checkObserve(
   path: readonly PathSegment[],
   problem: Report,
 ): void {
-  const action = 'reach' in step ? 'reach' : 'never'
-  if (target.scheme === 'sqs') {
-    problem(
-      [...path, action],
-      "an SQS queue can't be a checkpoint: reading it would take messages from the service that consumes it (spec §1.4, R3). Watch the next hop downstream instead",
-    )
-    return
-  }
-  if (target.scheme === 'eventbridge') {
-    problem([...path, action], 'an EventBridge bus can only be a source for now')
-    return
-  }
   if ((target.scheme === 'sns' || target.scheme === 'kinesis') && step.correlate === undefined) {
     const service = target.scheme === 'sns' ? 'an SNS' : 'a Kinesis'
     problem(path, `${service} checkpoint needs correlate, the path to the dye, like $.body.orderId`)

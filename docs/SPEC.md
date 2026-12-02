@@ -77,7 +77,7 @@ These are invariants. Each one needs an automated test (§18). Rules R3–R5 are
 
 - **R1.** No AWS call other than `sts:GetCallerIdentity` before the account guard passes (§5.3).
 - **R2.** Never write to a resource in an account that isn't allowed.
-- **R3.** Never receive from, purge, delete from or change attributes of a queue dye-test didn't create.
+- **R3.** Never receive from, purge, delete from or change attributes of a queue dye-test didn't create. An SQS checkpoint is only ever seen through the logs of the Lambdas that read the queue (§9.9).
 - **R4.** Never change the configuration of an application resource. That covers:
   - topic attributes and policies;
   - queue attributes and policies;
@@ -597,8 +597,10 @@ Nothing requires services to read the marker. It is left off when adding it woul
 
 | Factory | Kind | Matched by | Options | Timestamp |
 | --- | --- | --- | --- | --- |
-| `sns.topic(name, opts)` | tap (§9.3) | value at `correlate` | `correlate` (required), `match`, `filter: 'none' \| 'dye-prefix'`, `decode`, `after` | envelope `Timestamp` (publish time), 1 ms |
+| `sns.topic(name, opts)` | tap (§9.3), or through logs where `createTaps` is off (§9.9) | value at `correlate` | `correlate` (required), `match`, `filter: 'none' \| 'dye-prefix'`, `decode`, `logs`, `after` | envelope `Timestamp` (publish time), 1 ms |
 | `kinesis.stream(name, opts)` | tap (§9.4) | value at `correlate` | `correlate` (required), `partitionKey` (shard hint: a key, or a function of the dyes), `match`, `decode`, `after` | `ApproximateArrivalTimestamp`, 1 ms |
+| `sqs.queue(name, opts)` | through logs only (§9.9) | `contains` (default) or a path into the message | `correlate`, `match`, `logs`, `after` | when the consumer logged it, approximate |
+| `eventbridge.bus(name, opts)` | through logs (§9.9) | `contains` (default) or a path into the event's `detail` | `correlate`, `match`, `logs`, `after` | when the consumer logged it, approximate |
 | `dynamodb.table(name, opts)` | lookup | `GetItem(key)` | `key` (required), `match`, `timestampFrom` (path to an item attribute holding a time), `after` | observation time ± poll interval, or `timestampFrom` |
 | `s3.bucket(name, opts)` | lookup | `HeadObject(key)` | `key` (required), `match`, `decode`, `after` | `LastModified`, 1 s |
 | `logs.group(name, opts)` | tap (§9.8), read-only | `contains` (default): the dye anywhere in the line; or a path into a structured line | `correlate`, `match`, `after` | the log event's timestamp, from the emitting service's clock, 1 ms |
@@ -810,7 +812,7 @@ Each step has exactly one action key. It can also have `id` (default `step<N>`; 
 
 Each accepts a name or an ARN (§4.4). A value without `://` is a flow source or checkpoint name, and needs `flow:`. Targets of `reach` and `never`, and the fields that decide which tap they use (`correlate`, `filter`, `decode`), may only reference `vars`, `env`, `environment`, `run`, `dye` and `dyes`. That way every tap can be opened before the first fixture.
 
-A field only some targets take is checked when the file loads, for example `subject` on a Kinesis put, or `key` on an SNS checkpoint. An SQS target can't be a checkpoint (R3).
+A field only some targets take is checked when the file loads, for example `subject` on a Kinesis put, or `key` on an SNS checkpoint. SQS and EventBridge targets are checkpoints seen through their consumers' logs (§9.9), and `logs:` (one log group or a list) names the groups when discovery can't find them. A log group can't be a source.
 
 **The `aws` escape hatch.**
 
@@ -1108,6 +1110,23 @@ A log group is read like a Kinesis stream: from the past, within a budget, and c
 - **Throttling:** backs off as the Kinesis tap does, and counts it.
 - **Later:** Live Tail streams lines instead of polling (15 sessions per account and region, billed per minute). M6 compares the two on real AWS.
 
+### 9.9 Watching through logs
+
+Some checkpoints can't be watched directly here: an SNS topic (or EventBridge bus) where `createTaps` is off, since its tap would create a queue and a subscription (or a rule); and an SQS queue anywhere, since reading it would take the application's messages (R3). These are watched through the logs of the services that consume them instead, read-only.
+
+- **When:** the tap host decides when the tap opens. A tap adapter that `creates` resources falls back where `createTaps` is off; one that is `logsOnly` (SQS, and EventBridge until its rule taps) always does.
+- **Discovery**, with read-only calls, from the resource to its consumers' log groups:
+  - **SNS topic:** `ListSubscriptionsByTopic`. A Lambda subscriber's group comes from `GetFunctionConfiguration`: its `LoggingConfig.LogGroup`, else `/aws/lambda/<name>`. An SQS subscriber leads, through `ListEventSourceMappings`, to the Lambdas that read the queue. dye-test's own tap queues are skipped.
+  - **SQS queue:** `ListEventSourceMappings` for the queue.
+  - **EventBridge bus:** `ListRules` and `ListTargetsByRule`. A log group target is read directly; Lambda and SQS targets as above. Disabled rules and dye-test's own are skipped.
+  - **What can't be seen** (an HTTPS subscriber, a queue no Lambda reads, a function in another account) is listed, and if nothing can be seen the checkpoint fails with a `DyeTapError` that says so and how to name log groups with `logs:`.
+- **Override:** `logs:` on the checkpoint names the log groups, instead of discovery: for an ECS service polling a queue, or to pick among several.
+- **Unwrapping:** each line is unwrapped back to the message the resource carried: the SQS record, then the SNS envelope (or SNS's Lambda event, `Records[].Sns`), then the message; or an EventBridge event's `detail`; including several messages from a batch logged in one line, and an event logged as a JSON string. An unwrapped message is keyed by its own id, so two consumers logging one message count as a duplicate. A line nothing unwraps from is kept as logged, marked `meta.unwrapped: false`.
+- **Matching:** the run correlates by `contains` (the dye anywhere in the message or line), since the checkpoint's `correlate` points into the message, not the log line. `match` only passes for an unwrapped message; on a line that isn't the whole event, it's a near miss that says so.
+- **`never`** through logs is inconclusive (`DyeTapError`) unless the dye shows up, in which case it fails as usual: a line that isn't logged proves nothing.
+- **Labels:** the trace label gains `(via logs)`, a line under it says which groups and why (`via logs /aws/lambda/reserve (reserve subscribes to inventory-events)`), and the time is shown as approximate. The observation's `meta.via` and the JSON report carry the same. The host logs one warning per fallback with its caveats: it shows a consumer received the message, one step after the resource; its time is when the consumer logged it; `match` needs whole events logged; and what can't be seen.
+- **`doctor`** shows each such checkpoint's route before anything runs (§13.3).
+
 ---
 
 ## 10. Trace and timing
@@ -1125,6 +1144,7 @@ Each step adds a trace entry: `{ id, kind, label, status, startedAt, endedAt, at
 | S3 lookup | `LastModified`: whole seconds, truncated, so recorded as the middle of that second | ± 500 ms |
 | DynamoDB lookup | observation time, or `timestampFrom` (epoch seconds or milliseconds, or ISO 8601; whole seconds as for S3) | ± poll interval |
 | HTTP / `eventually` | observation time | ± interval |
+| Seen through a consumer's logs (§9.9) | when the consumer logged it | shown as approximate, `~` |
 
 - **Deltas:** each entry is shown relative to the run's first put and to its upstream: `after`, or by default the previous step. Flows can declare `after` to describe fan-out correctly.
 - **Mixed clocks:** a delta between an AWS timestamp and a local one is marked `~`. dye-test doesn't correct clock skew, so machines should use NTP.
@@ -1260,6 +1280,7 @@ Scenarios are found, loaded and checked before anything touches AWS: before cred
 | DynamoDB table | `DescribeTable` |
 | EventBridge bus | `DescribeEventBus` |
 | Log group | `DescribeLogGroups` with the name as prefix |
+| Each SNS, SQS or EventBridge checkpoint | how it will be watched: directly (with `createTaps`), or through which consumers' logs, found as a run would (§9.9); a checkpoint nothing would see fails |
 | HTTP API | a request to `baseUrl`; any response counts as reachable |
 | LocalStack | `GET /_localstack/health` on the endpoint |
 
@@ -1450,6 +1471,7 @@ The services themselves don't change. What the environment needs:
 | SNS taps (queues) | `sqs:CreateQueue`, `DeleteQueue`, `GetQueueUrl`, `GetQueueAttributes`, `SetQueueAttributes`, `ReceiveMessage`, `DeleteMessage`, `TagQueue`, `ListQueueTags` | `arn:aws:sqs:<region>:<account>:dyetest-*` |
 | | `sqs:ListQueues` | `*` |
 | SNS taps (subscriptions) | `sns:Subscribe`, `Unsubscribe`, `GetSubscriptionAttributes`, `ConfirmSubscription`, `ListSubscriptionsByTopic`, and `GetTopicAttributes` for `doctor` | the topics you observe |
+| Watching through logs (§9.9) | `sns:ListSubscriptionsByTopic`, `lambda:ListEventSourceMappings`, `lambda:GetFunctionConfiguration`, `events:ListRules`, `events:ListTargetsByRule`, plus the log checkpoint actions | the topics, queues, buses and functions involved |
 | Kinesis taps | `kinesis:DescribeStreamSummary`, `ListShards`, `GetShardIterator`, `GetRecords` | the streams you observe |
 | Sources | `kinesis:PutRecord`, `sqs:GetQueueUrl`, `sqs:SendMessage`, `sns:Publish`, `events:PutEvents`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
 | Auto-cleanup | `s3:DeleteObject`, `s3:DeleteObjectVersion`, `dynamodb:DeleteItem` | the same sources |
@@ -1611,6 +1633,7 @@ Each milestone ends with its exit check passing in CI.
    **Found before M5:**
    - EventBridge `PutEvents` on a custom bus works, and a rule delivers to an SQS target (M5 step 2).
    - CloudWatch Logs `FilterLogEvents` works by `logGroupName`, but LocalStack doesn't accept a name as `logGroupIdentifier` (AWS does), and it ignores `filterPattern`, returning every line. So the logs tap's AWS-side filter is only checked on real AWS (M6); its correctness never depends on it. Live Tail isn't supported (M5 step 3).
+   - Lambda `CreateFunction` works without Docker (the function stays `Pending`), and `GetFunctionConfiguration` (with a custom `LoggingConfig.LogGroup`), `ListEventSourceMappings` by queue and Lambda subscriptions to topics all work, so discovery is tested end to end. `DeleteFunction` fails on a function that never became active (M5 step 4).
    - LocalStack lets a queue be recreated straight after it's deleted; AWS refuses for 60 s (`QueueDeletedRecently`). Taps skip such names (§9.3), which only unit tests can check here.
 4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M6.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.

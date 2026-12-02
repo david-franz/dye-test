@@ -35,6 +35,7 @@ import type {
 } from '../../core/taps/types'
 import { ownSubscriptions } from '../allowlist'
 import { clientFor } from '../clients'
+import { logsFallback } from '../discover'
 import { decodeBody } from '../encode'
 import { explainAwsError } from '../resources'
 import { sqsClient } from '../sqs/index'
@@ -815,6 +816,8 @@ export const snsTapAdapter: TapAdapter = {
   service: 'sns',
   scheme: 'sns',
   creates: 'a dyetest-* SQS queue subscribed to the topic',
+  // With createTaps off, the topic is watched through its subscribers' logs (spec §9.9).
+  fallback: (ctx, target, options) => logsFallback(ctx, 'sns', target, options),
   resolve: (ctx, name) => snsAdapter.resolve(ctx, name),
   identity: identityOf,
   sweep: sweepTaps,
