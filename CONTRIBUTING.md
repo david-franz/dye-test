@@ -48,15 +48,23 @@ If integration tests start timing out across the board, including ones that only
 
 ## Releasing
 
-dye-test is in prerelease mode (`.changeset/pre.json`): versions are `0.1.0-alpha.N`, and `publishConfig` sends them to npm's `next` tag, so `npm install dye-test` doesn't pick them up by accident.
+dye-test is in prerelease mode (`.changeset/pre.json`): versions are `0.1.0-alpha.N`, published under npm's `next` tag, so `npm install dye-test` doesn't pick them up by accident.
+
+Releases are published from GitHub Actions (`.github/workflows/release.yml`), never from a laptop, so every version carries a [provenance statement](https://docs.npmjs.com/generating-provenance-statements): a signed record, shown on npmjs.com, of the commit and workflow that built it. Provenance needs the repository to be public.
 
 For each change users will notice, run `npm run changeset` and describe it in a sentence. Then, to publish an alpha:
 
-1. Make sure CI is green on Linux, macOS and Windows, and run `npm run test:integration` against a fresh LocalStack.
-2. `npx changeset version` bumps the version (`0.1.0-alpha.1`, …) and updates `CHANGELOG.md`. Commit that.
-3. `npm login` once, then `npm publish --tag next`. Say the tag explicitly: npm 11's dry run ignores `publishConfig.tag`. `prepublishOnly` runs `npm run check` and `npm run smoke` first, so nothing unchecked gets published. `npm publish --dry-run --tag next` shows what would go up.
-4. Check it: `npm view dye-test dist-tags`, and `npm install --save-dev dye-test@next` in a scratch project.
+1. `npx changeset version` bumps the version (`0.1.0-alpha.1`, …) and updates `CHANGELOG.md`. Commit and push it, and wait for CI to pass on Linux, macOS and Windows.
+2. In GitHub, **Actions → Release → Run workflow**, with tag `next`. It runs the integration tests against LocalStack, then `npm publish --provenance`, whose `prepublishOnly` runs `npm run check` and `npm run smoke` first.
+3. Check it: `npm view dye-test dist-tags`, the provenance section on the package's npmjs.com page, and `npm install --save-dev dye-test@next` in a scratch project.
 
-The GitHub repository must be public before the first publish, or the links on npm's page won't work for anyone else.
+**The first publish** needs a token, because npm only lets you set up trusted publishing for a package that already exists:
 
-For 0.1.0 itself (M6): `npx changeset pre exit`, `npx changeset version`, remove `"tag": "next"` from `publishConfig` so it goes to `latest`, and publish.
+1. Make the GitHub repository public.
+2. On npmjs.com, create a granular access token that can publish (it can't be limited to a package that doesn't exist yet; give it a short expiry), and add it to the repository's secrets as `NPM_TOKEN`.
+3. Run the Release workflow as above.
+4. On the package's settings page on npmjs.com, add a trusted publisher: GitHub Actions, repository `david-franz/dye-test`, workflow `release.yml`, environment `npm`. Then delete the token on npmjs.com, delete the `NPM_TOKEN` secret, and remove the `NODE_AUTH_TOKEN` line from the workflow. From then on, releases need no token at all.
+
+`npm publish --dry-run --tag next` locally shows what would go up, without publishing.
+
+For 0.1.0 itself (M6): `npx changeset pre exit`, `npx changeset version`, remove `"tag": "next"` from `publishConfig`, and run the Release workflow with tag `latest`.

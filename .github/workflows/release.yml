@@ -1,0 +1,59 @@
+name: Release
+
+# Publishes dye-test to npm from GitHub Actions, so each version carries a provenance statement:
+# a signed record, shown on npmjs.com, of the commit and workflow that built it. Provenance needs a
+# public repository. Run this by hand from the Actions tab once CI is green on the commit.
+#
+# First publish: npm only lets you set up trusted publishing for a package that exists, so the
+# first run uses a granular access token in the NPM_TOKEN secret (it still gets provenance). Then,
+# on npmjs.com, add this repository, workflow file and environment as the package's trusted
+# publisher, delete the token and the secret, and remove NODE_AUTH_TOKEN below. See CONTRIBUTING.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: npm dist-tag to publish under
+        required: true
+        default: next
+        type: choice
+        options: [next, latest]
+
+permissions:
+  contents: read
+  # The OIDC token npm signs the provenance statement with, and trusted publishing uses.
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to npm (${{ inputs.tag }})
+    runs-on: ubuntu-latest
+    # Add required reviewers to this environment in the repository settings to gate releases.
+    environment: npm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11
+      - run: npm ci
+      - name: Start LocalStack
+        run: docker compose up -d --wait
+      - run: npm run test:integration
+      # prepublishOnly runs lint, typecheck, unit tests, build and the smoke test, which with
+      # LocalStack up also runs a scenario from the installed package.
+      - run: npm publish --provenance --access public --tag ${{ inputs.tag }}
+        env:
+          # For the first publish only; remove once trusted publishing is set up (a token, when
+          # set, is used instead of trusted publishing).
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: LocalStack logs
+        if: failure()
+        run: docker compose logs localstack
