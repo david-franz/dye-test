@@ -214,5 +214,7 @@ steps:
       new RegExp(`✓ watch sqs ${reservations.name} +through logs ${reserve.logGroup}`),
     )
     expect(text).toMatch(/✗ watch sqs .*nobody-reads-this +no consumer whose logs see it was found/)
+    // Only watching, and through logs: read is all it needs.
+    expect(text).toContain('permissions: read (example policies in docs/iam: dye-test-read.json)')
   }, 60_000)
 })

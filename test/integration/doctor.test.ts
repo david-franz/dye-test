@@ -144,6 +144,10 @@ describe('dye doctor', () => {
     expect(lines).toContain(
       `✓ watch sns ${names.topic}  directly, with a dyetest-* SQS queue subscribed to the topic (flow orders)`,
     )
+    // The flow sends test data and taps a topic directly here.
+    expect(lines).toContain(
+      'permissions: read, write, taps (example policies in docs/iam: dye-test-read.json, dye-test-write.json, dye-test-taps.json)',
+    )
     expect(result.stdout).toContain('doctor: 8 passed, 1 failed')
     expect(result.code, result.stderr).toBe(1)
   }, 60_000)

@@ -1,0 +1,69 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PutRecords",
+      "Effect": "Allow",
+      "Action": [
+        "kinesis:PutRecord"
+      ],
+      "Resource": "arn:aws:kinesis:*:123456789012:stream/*"
+    },
+    {
+      "Sid": "SendMessages",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:GetQueueUrl",
+        "sqs:SendMessage"
+      ],
+      "Resource": "arn:aws:sqs:*:123456789012:*"
+    },
+    {
+      "Sid": "PublishMessages",
+      "Effect": "Allow",
+      "Action": [
+        "sns:Publish"
+      ],
+      "Resource": "arn:aws:sns:*:123456789012:*"
+    },
+    {
+      "Sid": "PutEvents",
+      "Effect": "Allow",
+      "Action": [
+        "events:PutEvents"
+      ],
+      "Resource": "arn:aws:events:*:123456789012:event-bus/*"
+    },
+    {
+      "Sid": "PutAndDeleteObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": [
+        "arn:aws:s3:::*",
+        "arn:aws:s3:::*/*"
+      ]
+    },
+    {
+      "Sid": "PutAndDeleteItems",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:DescribeTable",
+        "dynamodb:PutItem",
+        "dynamodb:DeleteItem"
+      ],
+      "Resource": "arn:aws:dynamodb:*:123456789012:table/*"
+    },
+    {
+      "Sid": "EncryptWrites",
+      "Effect": "Allow",
+      "Action": [
+        "kms:GenerateDataKey"
+      ],
+      "Resource": "arn:aws:kms:*:123456789012:key/*"
+    }
+  ]
+}

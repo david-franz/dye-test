@@ -1,0 +1,113 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AccountGuard",
+      "Effect": "Allow",
+      "Action": [
+        "sts:GetCallerIdentity"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadStreams",
+      "Effect": "Allow",
+      "Action": [
+        "kinesis:DescribeStreamSummary",
+        "kinesis:ListShards",
+        "kinesis:GetShardIterator",
+        "kinesis:GetRecords"
+      ],
+      "Resource": "arn:aws:kinesis:*:123456789012:stream/*"
+    },
+    {
+      "Sid": "FindQueues",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:GetQueueUrl"
+      ],
+      "Resource": "arn:aws:sqs:*:123456789012:*"
+    },
+    {
+      "Sid": "ReadTopics",
+      "Effect": "Allow",
+      "Action": [
+        "sns:GetTopicAttributes",
+        "sns:ListSubscriptionsByTopic"
+      ],
+      "Resource": "arn:aws:sns:*:123456789012:*"
+    },
+    {
+      "Sid": "ReadBuses",
+      "Effect": "Allow",
+      "Action": [
+        "events:DescribeEventBus",
+        "events:ListRules",
+        "events:ListTargetsByRule"
+      ],
+      "Resource": "arn:aws:events:*:123456789012:*"
+    },
+    {
+      "Sid": "ReadLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents",
+        "logs:DescribeLogGroups"
+      ],
+      "Resource": "arn:aws:logs:*:123456789012:log-group:*"
+    },
+    {
+      "Sid": "FindQueueReaders",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:ListEventSourceMappings"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "FindFunctionLogs",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:GetFunctionConfiguration"
+      ],
+      "Resource": "arn:aws:lambda:*:123456789012:function:*"
+    },
+    {
+      "Sid": "LookUpObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::*",
+        "arn:aws:s3:::*/*"
+      ]
+    },
+    {
+      "Sid": "LookUpItems",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:DescribeTable",
+        "dynamodb:GetItem"
+      ],
+      "Resource": "arn:aws:dynamodb:*:123456789012:table/*"
+    },
+    {
+      "Sid": "SignedHttp",
+      "Effect": "Allow",
+      "Action": [
+        "execute-api:Invoke"
+      ],
+      "Resource": "arn:aws:execute-api:*:123456789012:*"
+    },
+    {
+      "Sid": "DecryptReads",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt"
+      ],
+      "Resource": "arn:aws:kms:*:123456789012:key/*"
+    }
+  ]
+}

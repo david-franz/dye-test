@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import type { AwsProfile } from '../../../src/aws/profiles'
 import { initCommand, type Prompter, terminalPrompter } from '../../../src/cli/commands/init'
-import { EXAMPLE_ACCOUNT, iamPolicyTemplate } from '../../../src/cli/templates'
+import { EXAMPLE_ACCOUNT, IAM_LEVELS, iamPolicyTemplate } from '../../../src/cli/templates'
 import { clearConfigCache, loadConfig } from '../../../src/core/config/load'
 import { DyeConfigError } from '../../../src/core/errors'
 import { parseScenario } from '../../../src/yaml/load'
@@ -103,7 +103,7 @@ describe('dye init --yes', () => {
     const compose = parseYaml(await read('docker-compose.localstack.yml'))
     expect(compose.services.localstack.image).toBe('localstack/localstack:4.14.0')
     expect(await exists('vitest.e2e.config.ts')).toBe(false)
-    expect(await exists('dye-test-policy.json')).toBe(false)
+    expect(await exists('dye-test-read.json')).toBe(false)
     expect(out.out.join('\n')).toContain(
       'Wrote dye.config.ts, e2e/example.dye.yaml, .gitignore, docker-compose.localstack.yml.',
     )
@@ -163,7 +163,7 @@ describe('dye init, answering questions', () => {
       'Write tests in TypeScript, or YAML only? (typescript/yaml) [typescript]',
       'Add a test:e2e script to package.json? (Y/n)',
       'Write docker-compose.localstack.yml for LocalStack? (Y/n)',
-      'Write the example IAM policy, with these account ids? (Y/n)',
+      'Write the example IAM policies (read and write), with these account ids? (Y/n)',
     ])
 
     const config = await loadWritten()
@@ -194,9 +194,13 @@ describe('dye init, answering questions', () => {
       'npx dye run --env dev --reporter console --reporter junit',
     )
 
-    const policy = JSON.parse(await read('dye-test-policy.json'))
-    expect(JSON.stringify(policy)).toContain('arn:aws:sqs:*:111111111111:dyetest-*')
-    expect(JSON.stringify(policy)).not.toContain('999999999999')
+    const readPolicy = await read('dye-test-read.json')
+    const writePolicy = await read('dye-test-write.json')
+    expect(readPolicy).toContain('arn:aws:kinesis:*:111111111111:stream/*')
+    expect(writePolicy).toContain('arn:aws:sqs:*:111111111111:*')
+    expect(`${readPolicy}${writePolicy}`).not.toContain('999999999999')
+    // Taps are off by default, so init doesn't write their policy.
+    expect(await exists('dye-test-taps.json')).toBe(false)
   })
 
   it('asks before overwriting, and keeps the file when told no', async () => {
@@ -236,19 +240,31 @@ describe('dye init, answering questions', () => {
   })
 })
 
-describe('the example IAM policy', () => {
-  it('is what init writes, for the documentation account', async () => {
-    const file = await readFile(join(ROOT, 'docs/iam/dye-test-policy.json'), 'utf8')
-    expect(file).toBe(iamPolicyTemplate([EXAMPLE_ACCOUNT]))
+describe('the example IAM policies', () => {
+  const actionsOf = (level: (typeof IAM_LEVELS)[number]) =>
+    (
+      JSON.parse(iamPolicyTemplate(level, [EXAMPLE_ACCOUNT])).Statement as { Action: string[] }[]
+    ).flatMap((s) => s.Action)
+
+  it('are what init writes, for the documentation account', async () => {
+    for (const level of IAM_LEVELS) {
+      const file = await readFile(join(ROOT, `docs/iam/dye-test-${level}.json`), 'utf8')
+      expect(file).toBe(iamPolicyTemplate(level, [EXAMPLE_ACCOUNT]))
+    }
   })
 
-  it("covers every command dye-test's clients may send", async () => {
+  it('give read nothing that writes, and only taps anything that creates (R9)', () => {
+    const writes = /:(Put|Send|Publish|Delete|Create|Tag|Subscribe|Unsubscribe|Confirm|Receive)/
+    expect(actionsOf('read').filter((a) => writes.test(a))).toEqual([])
+    const creates = /^(sqs:CreateQueue|sqs:TagQueue|sns:Subscribe|sns:ConfirmSubscription)$/
+    expect([...actionsOf('read'), ...actionsOf('write')].filter((a) => creates.test(a))).toEqual([])
+    // Nothing dye-test sends needs SetQueueAttributes: the tap queue's policy is set on creation.
+    expect(actionsOf('taps')).not.toContain('sqs:SetQueueAttributes')
+  })
+
+  it("together cover every command dye-test's clients may send", async () => {
     const { ALLOWLISTS, iamAction } = await import('../../../src/aws/allowlist')
-    const actions = new Set(
-      (
-        JSON.parse(iamPolicyTemplate([EXAMPLE_ACCOUNT])).Statement as { Action: string[] }[]
-      ).flatMap((s) => s.Action),
-    )
+    const actions = new Set(IAM_LEVELS.flatMap(actionsOf))
     // HeadObject is covered by GetObject, and HeadBucket by ListBucket.
     const covered: Record<string, string> = {
       's3:HeadObject': 's3:GetObject',

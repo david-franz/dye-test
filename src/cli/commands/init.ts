@@ -210,9 +210,15 @@ export async function initCommand(
     const accounts = environments.flatMap((env) => (env.accountId ? [env.accountId] : []))
     if (
       accounts.length > 0 &&
-      (await confirm('Write the example IAM policy, with these account ids?', true))
+      (await confirm(
+        'Write the example IAM policies (read and write), with these account ids?',
+        true,
+      ))
     ) {
-      await write('dye-test-policy.json', iamPolicyTemplate([...new Set(accounts)]))
+      // Taps are off by default, so their policy is only in docs/iam, for whoever turns them on.
+      for (const level of ['read', 'write'] as const) {
+        await write(`dye-test-${level}.json`, iamPolicyTemplate(level, [...new Set(accounts)]))
+      }
     }
 
     io.out(written.length > 0 ? `\nWrote ${written.join(', ')}.` : '\nNothing written.')

@@ -48,6 +48,9 @@ interface ResourceUse {
   from: string[]
 }
 
+/** Whether a resource is written to or watched, for the permission levels it needs. */
+type Role = 'source' | 'checkpoint'
+
 const MARK = { ok: '✓', failed: '✗', skipped: '-' } as const
 
 /**
@@ -84,7 +87,9 @@ export async function doctorCommand(
   for (const line of await checkApis(session, deps)) print(line)
 
   const uses = new Map<string, ResourceUse>()
-  const add = (scheme: Scheme, name: string, from: string) => {
+  let sends = false
+  const add = (scheme: Scheme, name: string, from: string, role: Role) => {
+    if (role === 'source') sends = true
     const key = `${scheme}|${name}`
     const use = uses.get(key) ?? { scheme, name, from: [] }
     if (!use.from.includes(from)) use.from.push(from)
@@ -142,10 +147,23 @@ export async function doctorCommand(
     }
   }
 
+  io.out(permissionsLine(session, sends, [...watched.values()]))
   const failed = lines.filter((l) => l.status === 'failed').length
   const passed = lines.filter((l) => l.status === 'ok').length
   io.out(`\ndoctor: ${passed} passed${failed > 0 ? `, ${failed} failed` : ''}`)
   if (failed > 0) io.setExitCode(1)
+}
+
+/**
+ * The permission levels what doctor checked needs (spec §16.1): read always; write when anything
+ * sends test data; taps when a checkpoint would create a tap here.
+ */
+function permissionsLine(session: Session, sends: boolean, watched: readonly Watched[]): string {
+  const taps =
+    session.environment.createTaps && watched.some((w) => w.tap.adapter.creates !== undefined)
+  const levels = ['read', ...(sends ? ['write'] : []), ...(taps ? ['taps'] : [])]
+  const files = levels.map((level) => `dye-test-${level}.json`).join(', ')
+  return `permissions: ${levels.join(', ')} (example policies in docs/iam: ${files})`
 }
 
 export function formatLine(line: DoctorLine): string {
@@ -288,7 +306,7 @@ async function checkRoutes(session: Session, watched: readonly Watched[]): Promi
 /** Every source and checkpoint in the config's flows. */
 async function flowResources(
   session: Session,
-  add: (scheme: Scheme, name: string, from: string) => void,
+  add: (scheme: Scheme, name: string, from: string, role: Role) => void,
   watch: Watch,
 ): Promise<DoctorLine[]> {
   let flows: Awaited<ReturnType<typeof sessionFlows>>
@@ -311,7 +329,12 @@ async function flowResources(
     for (const [key, ref, isCheckpoint] of refs) {
       try {
         const name = typeof ref.name === 'function' ? ref.name(refContext) : ref.name
-        add(ref.adapter.scheme as Scheme, name, `flow ${flow.name}`)
+        add(
+          ref.adapter.scheme as Scheme,
+          name,
+          `flow ${flow.name}`,
+          isCheckpoint ? 'checkpoint' : 'source',
+        )
         if (isCheckpoint) watch(ref as CheckpointRef, name, `flow ${flow.name}`)
       } catch (error) {
         lines.push({
@@ -334,7 +357,7 @@ async function scenarioResources(
   paths: readonly string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
-  add: (scheme: Scheme, name: string, from: string) => void,
+  add: (scheme: Scheme, name: string, from: string, role: Role) => void,
   watch: Watch,
 ): Promise<DoctorLine[]> {
   if (paths.length === 0) return []
@@ -381,7 +404,7 @@ function scenarioTargets(
   scenario: LoadedScenario,
   shown: string,
   env: NodeJS.ProcessEnv,
-  add: (scheme: Scheme, name: string, from: string) => void,
+  add: (scheme: Scheme, name: string, from: string, role: Role) => void,
   watch: Watch,
 ): DoctorLine[] {
   const lines: DoctorLine[] = []
@@ -415,7 +438,8 @@ function scenarioTargets(
     try {
       const parsed = parseTarget(interpolateString(raw, scope))
       // A flow name: the flow's own resources are checked already.
-      if (parsed) add(parsed.scheme, parsed.name, where)
+      if (parsed)
+        add(parsed.scheme, parsed.name, where, step.kind === 'put' ? 'source' : 'checkpoint')
       if (parsed && step.kind !== 'put' && ['sns', 'sqs', 'eventbridge'].includes(parsed.scheme)) {
         const logs = interpolate(step.fields.logs, scope) as string | string[] | undefined
         const ref = checkpointFor(parsed, {

@@ -1248,7 +1248,7 @@ Interactive; `--yes` accepts every default. It never overwrites an existing file
 5. **Optional extras:**
    - `docker-compose.localstack.yml`, pinned to a LocalStack 4.x tag;
    - a CI template (`--ci github` writes `.github/workflows/dye-e2e.yml`, `--ci gitlab` writes `.gitlab-ci.yml`, §16.2), for the first real-AWS environment, or LocalStack if there is none;
-   - the example IAM policy as `dye-test-policy.json`, with your account ids filled in.
+   - the example IAM policies `dye-test-read.json` and `dye-test-write.json`, with your account ids filled in (the taps policy stays in `docs/iam/`, since taps are off by default).
 
 ### 13.2 `run`
 
@@ -1284,7 +1284,7 @@ Scenarios are found, loaded and checked before anything touches AWS: before cred
 | HTTP API | a request to `baseUrl`; any response counts as reachable |
 | LocalStack | `GET /_localstack/health` on the endpoint |
 
-It prints whether the environment allows `createTaps`. Where it does, `--probe-taps` also creates and deletes a probe queue (`dyetest-probe-<owner>-…`, tagged like a tap queue, so sweep removes it if doctor dies) to check tap permissions. Given scenario paths, `doctor` doubles as a dry run: it resolves every target and runs the guard without injecting anything.
+It prints whether the environment allows `createTaps`, and which permission levels (§16.1) what it checked needs. Where it does, `--probe-taps` also creates and deletes a probe queue (`dyetest-probe-<owner>-…`, tagged like a tap queue, so sweep removes it if doctor dies) to check tap permissions. Given scenario paths, `doctor` doubles as a dry run: it resolves every target and runs the guard without injecting anything.
 
 - **Output:** one line per check (`✓`, `✗`, or `-` for skipped), naming the flows and scenario lines that use each resource, then a count. The exit code is 1 if any check failed.
 - **Targets known only during a run,** such as one that uses `${dye}`, are listed as skipped. Flow names in scenarios are covered by checking the flow's own resources.
@@ -1463,23 +1463,39 @@ interface TapHandle {
 
 The services themselves don't change. What the environment needs:
 
-**An IAM role or SSO permission set for test runs.** An example policy ships as `docs/iam/dye-test-policy.json` (for account `123456789012`), and `dye init` writes it with your account ids. Its resources are wildcards within each account; narrow them to the resources your tests use. All actions below are prefixed with their service (`sqs:`, `sns:`, `kinesis:`, …).
+**An IAM role or SSO permission set for test runs**, with up to three levels of permission. Each level ships as an example policy in `docs/iam/` (for account `123456789012`), and `dye init` writes `read` and `write` with your account ids. `dye doctor` says which levels a project needs. Resources are wildcards within each account; narrow them to the resources your tests use.
 
-| Feature | Actions | Resources |
+**Read** (`dye-test-read.json`): watching. Enough for tests whose data goes in through your own API.
+
+| For | Actions | Resources |
 | --- | --- | --- |
-| Always | `sts:GetCallerIdentity` | `*` |
-| SNS taps (queues) | `sqs:CreateQueue`, `DeleteQueue`, `GetQueueUrl`, `GetQueueAttributes`, `SetQueueAttributes`, `ReceiveMessage`, `DeleteMessage`, `TagQueue`, `ListQueueTags` | `arn:aws:sqs:<region>:<account>:dyetest-*` |
-| | `sqs:ListQueues` | `*` |
-| SNS taps (subscriptions) | `sns:Subscribe`, `Unsubscribe`, `GetSubscriptionAttributes`, `ConfirmSubscription`, `ListSubscriptionsByTopic`, and `GetTopicAttributes` for `doctor` | the topics you observe |
-| Watching through logs (§9.9) | `sns:ListSubscriptionsByTopic`, `lambda:ListEventSourceMappings`, `lambda:GetFunctionConfiguration`, `events:ListRules`, `events:ListTargetsByRule`, plus the log checkpoint actions | the topics, queues, buses and functions involved |
-| Kinesis taps | `kinesis:DescribeStreamSummary`, `ListShards`, `GetShardIterator`, `GetRecords` | the streams you observe |
-| Sources | `kinesis:PutRecord`, `sqs:GetQueueUrl`, `sqs:SendMessage`, `sns:Publish`, `events:PutEvents`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
-| Auto-cleanup | `s3:DeleteObject`, `s3:DeleteObjectVersion`, `dynamodb:DeleteItem` | the same sources |
+| The account guard | `sts:GetCallerIdentity` | `*` |
+| Kinesis checkpoints | `kinesis:DescribeStreamSummary`, `ListShards`, `GetShardIterator`, `GetRecords` | the streams you watch |
 | Log checkpoints | `logs:FilterLogEvents`, `logs:DescribeLogGroups` (for `doctor`) | the log groups you watch |
-| Lookups | `s3:GetObject` (also covers `HeadObject`), `s3:ListBucket` (so a missing object is a 404, not a 403; also covers `doctor`'s `HeadBucket`), `dynamodb:GetItem` | the checkpoints |
+| Watching through logs (§9.9) | `sns:ListSubscriptionsByTopic`, `sqs:GetQueueUrl`, `events:ListRules`, `events:ListTargetsByRule`, `lambda:ListEventSourceMappings` (`*`), `lambda:GetFunctionConfiguration` | the topics, queues, buses and functions involved |
+| Lookups | `s3:GetObject` (also covers `HeadObject`), `s3:ListBucket` (so a missing object is a 404, not a 403; also covers `doctor`'s `HeadBucket`), `dynamodb:GetItem`, `dynamodb:DescribeTable` | the checkpoints |
+| `doctor` | `sns:GetTopicAttributes`, `events:DescribeEventBus` | the topics and buses |
 | Signed HTTP | `execute-api:Invoke` | the APIs |
-| KMS-encrypted resources | `kms:GenerateDataKey` (writes), `kms:Decrypt` (reads) | the keys |
+| KMS-encrypted resources | `kms:Decrypt` | the keys |
+
+**Write** (`dye-test-write.json`): sending test data, and deleting exactly what dye-test wrote (R6). Creates no infrastructure.
+
+| For | Actions | Resources |
+| --- | --- | --- |
+| Sources | `kinesis:PutRecord`, `sqs:GetQueueUrl`, `sqs:SendMessage`, `sns:Publish`, `events:PutEvents`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you send to |
+| Auto-cleanup | `s3:DeleteObject`, `s3:DeleteObjectVersion`, `dynamodb:DeleteItem` | the same sources |
+| KMS-encrypted resources | `kms:GenerateDataKey` | the keys |
 | S3 ledger (optional) | `s3:GetObject`, `PutObject`, `DeleteObject`, `ListBucket` | the ledger bucket |
+
+**Taps** (`dye-test-taps.json`): only for environments with `createTaps: true`. dye-test's own queues and subscriptions, to watch topics directly.
+
+| For | Actions | Resources |
+| --- | --- | --- |
+| SNS taps (queues) | `sqs:CreateQueue`, `DeleteQueue`, `GetQueueUrl`, `GetQueueAttributes`, `ReceiveMessage`, `DeleteMessage`, `TagQueue`, `ListQueueTags` | `arn:aws:sqs:<region>:<account>:dyetest-*` |
+| | `sqs:ListQueues` | `*` |
+| SNS taps (subscriptions) | `sns:Subscribe`, `Unsubscribe`, `GetSubscriptionAttributes`, `ConfirmSubscription`, `ListSubscriptionsByTopic` | the topics you watch |
+
+The tap queue's policy is set when it's created, so `sqs:SetQueueAttributes` isn't needed. All three levels are checked against real AWS in M6.
 
 **Topic policies.** Subscribing to a topic in the same account works with IAM alone, unless the topic policy explicitly denies it. A topic in another account needs its policy to allow `sns:Subscribe` for the test role.
 

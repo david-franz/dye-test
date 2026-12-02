@@ -38,7 +38,7 @@ If integration tests start timing out across the board, including ones that only
 | `npm test` / `npm run test:watch` | Unit tests |
 | `npm run test:integration` | Integration tests (needs LocalStack) |
 | `npm run smoke` | Packs the built package, installs it into a new project, and checks the entry points, `init`, `validate`, and `dye run` against LocalStack if it's up. Run `npm run build` first |
-| `npm run schema` | Regenerates the committed `schema/scenario.json` and `docs/iam/dye-test-policy.json`; unit tests fail when either is stale |
+| `npm run schema` | Regenerates the committed `schema/scenario.json` and the example IAM policies in `docs/iam/`; unit tests fail when any is stale |
 
 ## Rules worth knowing
 
