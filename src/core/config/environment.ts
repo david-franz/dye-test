@@ -59,6 +59,7 @@ export function resolveEnvironment(
     region: raw.region,
     vars: raw.vars ?? {},
     allowedAccounts: config.allowedAccounts,
+    createTaps: raw.createTaps ?? false,
     ...(raw.accountId ? { accountId: raw.accountId } : {}),
     ...(raw.profile ? { profile: raw.profile } : {}),
     ...(raw.role ? { role: raw.role } : {}),

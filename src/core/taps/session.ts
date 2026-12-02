@@ -47,6 +47,7 @@ export function tapHostContext(session: Session, clock: Clock = systemClock): Ho
     }),
     owner: session.owner,
     hostTag: hostTag(),
+    createTaps: session.environment.createTaps,
     warmupMs: settings.warmupMs,
     pollIntervalMs: settings.pollIntervalMs,
     heartbeatMs: DEFAULTS.taps.heartbeatMs,

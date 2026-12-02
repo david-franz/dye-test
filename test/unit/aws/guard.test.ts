@@ -14,6 +14,7 @@ const dev: ResolvedEnvironment = {
   accountId: '111111111111',
   vars: {},
   allowedAccounts: ['111111111111'],
+  createTaps: false,
 }
 const local: ResolvedEnvironment = {
   name: 'local',
@@ -23,6 +24,7 @@ const local: ResolvedEnvironment = {
   emulatorAccountId: '000000000000',
   vars: {},
   allowedAccounts: [],
+  createTaps: false,
 }
 const viaProfile: ResolvedCredentials = {
   credentials: { accessKeyId: 'a', secretAccessKey: 'b' },

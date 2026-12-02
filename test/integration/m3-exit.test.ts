@@ -96,6 +96,7 @@ beforeAll(async () => {
         local: {
           region: REGION,
           localstack: { endpoint },
+          createTaps: true,
           vars: { orderEvents: orderEvents.name, inventoryEvents: inventoryEvents.name, uploads },
         },
       },

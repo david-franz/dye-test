@@ -202,7 +202,14 @@ describe('resolveEnvironment', () => {
       accountId: '111111111111',
       vars: { stage: 'dev' },
       allowedAccounts: ['111111111111'],
+      createTaps: false,
     })
+  })
+
+  it('creates nothing unless the environment sets createTaps', () => {
+    expect(resolveEnvironment(valid(), 'dev').createTaps).toBe(false)
+    const dev = { region: 'ap-southeast-2', accountId: '111111111111', createTaps: true }
+    expect(resolveEnvironment(valid({ environments: { dev } }), 'dev').createTaps).toBe(true)
   })
 })
 

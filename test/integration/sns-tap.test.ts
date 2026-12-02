@@ -45,7 +45,11 @@ beforeAll(async () => {
   dir = await makeTempDir()
   clearConfigCache()
   const config = {
-    environments: { local: { region: REGION, localstack: { endpoint } } },
+    environments: {
+      local: { region: REGION, localstack: { endpoint }, createTaps: true },
+      // The default: dye-test may not create anything here (spec §1.4 R9).
+      shared: { region: REGION, localstack: { endpoint } },
+    },
     defaultEnvironment: 'local',
     allowedAccounts: [],
     taps: { warmup: '300ms' },
@@ -72,6 +76,32 @@ const subscriptions = async (topicArn: string) =>
 
 const failure = async (promise: Promise<unknown>) =>
   (await promise.catch((e: unknown) => e)) as Error
+
+describe('an environment without createTaps', () => {
+  it('sends to the topic, but refuses to create a tap on it, and creates nothing', async () => {
+    const tapQueues = async () =>
+      (await plain.sqs.send(new ListQueuesCommand({ QueueNamePrefix: `dyetest-${owner}-` })))
+        .QueueUrls ?? []
+    const before = await tapQueues()
+    const subscribed = (await subscriptions(events.arn)).length
+    const checkpoint = sns.topic(events.name, { correlate: '$.body.orderId' })
+    const error = await failure(
+      dye.run(
+        async (run) => {
+          await run.put(sns.topic(events.name), { orderId: run.dye })
+          await run.tap(checkpoint)
+        },
+        { env: 'shared' },
+      ),
+    )
+    expect(error).toBeInstanceOf(DyeTapError)
+    expect(error.message).toContain(
+      `Watching sns ${events.name} needs a dyetest-* SQS queue subscribed to the topic, and dye-test doesn't create anything in environment "shared" (createTaps is off).`,
+    )
+    expect(await tapQueues()).toEqual(before)
+    expect(await subscriptions(events.arn)).toHaveLength(subscribed)
+  })
+})
 
 describe('reach on an SNS topic', () => {
   it('sees a flow checkpoint, with the envelope time, attributes and message id', async () => {

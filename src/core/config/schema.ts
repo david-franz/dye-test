@@ -100,6 +100,8 @@ const environment = z
     endpoint: z.url().optional(),
     vars: z.record(z.string(), z.unknown()).optional(),
     ready: z.array(readyCheck).optional(),
+    // Off by default: dye-test creates nothing here unless allowed (spec §1.4 R9, §9.3).
+    createTaps: z.boolean().optional(),
   })
   .strict()
 

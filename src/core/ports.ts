@@ -31,6 +31,11 @@ export interface ResolvedEnvironment {
   role?: string
   vars: Vars
   allowedAccounts: readonly string[]
+  /**
+   * Whether dye-test may create its own tap resources here: SQS queues, SNS subscriptions,
+   * EventBridge rules. Off unless the environment sets `createTaps: true` (spec §1.4 R9).
+   */
+  createTaps: boolean
 }
 
 /** A profile chosen explicitly, and where it came from (for the banner). */

@@ -69,6 +69,25 @@ export const ALLOWLISTS: Readonly<Record<Service, Allowlist>> = {
 }
 
 /**
+ * Commands that create or change resources, which only taps send. Where an environment doesn't
+ * allow `createTaps`, a session's clients refuse them (R9), whatever asks.
+ */
+export const CREATING: Readonly<Partial<Record<Service, readonly string[]>>> = {
+  sqs: ['CreateQueue', 'TagQueue'],
+  sns: ['Subscribe', 'ConfirmSubscription'],
+}
+
+/** What a session's clients may send: everything, or without the creating commands (R9). */
+export function allowlistFor(service: Service, policy: { createTaps: boolean }): Allowlist {
+  const base = ALLOWLISTS[service]
+  const creating = CREATING[service]
+  if (policy.createTaps || !creating) return base
+  const refuse: InputRule = () =>
+    "this environment doesn't let dye-test create resources (createTaps is off, R9)"
+  return { ...base, ...Object.fromEntries(creating.map((command) => [command, refuse])) }
+}
+
+/**
  * Subscription ARNs seen pointing at a `dyetest-*` queue, from `Subscribe`, `ConfirmSubscription`,
  * `GetSubscriptionAttributes` or `ListSubscriptionsByTopic`. Only these may be unsubscribed (R5).
  */

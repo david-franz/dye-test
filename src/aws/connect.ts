@@ -1,6 +1,6 @@
 import { STSClient } from '@aws-sdk/client-sts'
 import type { Connection, EnvironmentConnector, SharedLedgerStore } from '../core/ports'
-import { clientConfig, guardClient } from './clients'
+import { clientConfig, guardClient, setClientPolicy } from './clients'
 import { pickProfile, resolveCredentials } from './credentials'
 import { verifyIdentity } from './guard'
 import { createSigV4Signer } from './signer'
@@ -19,6 +19,8 @@ export const awsConnector: EnvironmentConnector = {
         ? { endpoint: environment.endpoint, forcePathStyle: true }
         : { ignoreConfiguredEndpointUrls: true }),
     }
+    // R9: unless the environment allows taps, the session's clients can't create anything.
+    setClientPolicy(awsConfig, { createTaps: environment.createTaps })
     if (environment.kind === 'aws') {
       const env = options.env ?? process.env
       const configured = Object.keys(env).filter((k) => k.startsWith('AWS_ENDPOINT_URL'))

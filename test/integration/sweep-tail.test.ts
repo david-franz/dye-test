@@ -56,7 +56,7 @@ export const orders = defineFlow('orders', {
   configFile = await dir.write(
     'dye.config.ts',
     configSource({
-      environments: { local: { region: REGION, localstack: { endpoint } } },
+      environments: { local: { region: REGION, localstack: { endpoint }, createTaps: true } },
       defaultEnvironment: 'local',
       allowedAccounts: [],
       flows: ['flows/*.ts'],

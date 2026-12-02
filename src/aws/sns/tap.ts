@@ -814,6 +814,7 @@ async function claimQueue(
 export const snsTapAdapter: TapAdapter = {
   service: 'sns',
   scheme: 'sns',
+  creates: 'a dyetest-* SQS queue subscribed to the topic',
   resolve: (ctx, name) => snsAdapter.resolve(ctx, name),
   identity: identityOf,
   sweep: sweepTaps,

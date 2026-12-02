@@ -86,7 +86,7 @@ describe('dye init --yes', () => {
     const config = await loadWritten()
     // Accounts are only added when named: --yes never puts an account in the guard's list.
     expect(config.environments).toEqual({
-      local: { region: 'us-east-1', localstack: true, vars: { stage: 'local' } },
+      local: { region: 'us-east-1', localstack: true, createTaps: true, vars: { stage: 'local' } },
     })
     expect(config.defaultEnvironment).toBe('local')
     expect(config.allowedAccounts).toEqual([])

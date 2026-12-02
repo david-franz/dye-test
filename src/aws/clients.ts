@@ -1,6 +1,6 @@
 import type { HandlerExecutionContext, InitializeMiddleware, MiddlewareStack } from '@smithy/types'
 import type { Logger } from '../core/log'
-import { type Allowlist, checkCommand, type Service } from './allowlist'
+import { type Allowlist, allowlistFor, checkCommand, type Service } from './allowlist'
 
 /** The parts of an SDK v3 client dye-test relies on. */
 export interface SdkClient {
@@ -31,6 +31,22 @@ export interface CommandEvent {
 export const commandObservers = new Set<(event: CommandEvent) => void>()
 
 const cache = new WeakMap<object, Map<Service, SdkClient>>()
+
+/** What a session's clients may do, beyond the allowlists themselves. */
+export interface ClientPolicy {
+  /** Whether tap resources may be created (spec §1.4 R9). */
+  createTaps: boolean
+}
+
+const policies = new WeakMap<object, ClientPolicy>()
+
+/**
+ * Sets the policy for the clients made from a session's config. The connector sets it for every
+ * session. Without one (unit tests that build a context by hand), the full allowlists apply.
+ */
+export function setClientPolicy(awsConfig: object, policy: ClientPolicy): void {
+  policies.set(awsConfig, policy)
+}
 
 /**
  * How long dye-test's own clients wait for a connection before giving up on it (spec §17). The SDK
@@ -66,7 +82,12 @@ export function clientFor<C extends SdkClient>(
   const existing = clients.get(service)
   if (existing) return existing as C
   const client = create(clientConfig(ctx.awsConfig))
-  guardClient(client, service, { account: ctx.account, log: ctx.log })
+  const policy = policies.get(ctx.awsConfig) ?? { createTaps: true }
+  guardClient(client, service, {
+    account: ctx.account,
+    log: ctx.log,
+    allowlist: allowlistFor(service, policy),
+  })
   clients.set(service, client)
   return client
 }

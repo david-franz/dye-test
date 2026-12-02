@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { DyeTapError } from '../../../src/core/errors'
+import { TapHost } from '../../../src/core/taps/host'
 import type { TapSpec } from '../../../src/core/taps/types'
 import { FakeClock } from '../../helpers/fake-clock'
-import { fakeHost, fakeTap } from '../../helpers/fake-tap'
+import { fakeHost, fakeTap, hostContext } from '../../helpers/fake-tap'
 
 const target = (name: string) => ({
   service: 'sns',
@@ -39,6 +40,29 @@ describe('TapHost', () => {
     const d2 = await host.open(tap.adapter, spec('events', { decode: () => 'y' }))
     expect(d1.tapId).not.toBe(d2.tapId)
     expect((await host.open(tap.adapter, spec('events', { decode }))).tapId).toBe(d1.tapId)
+  })
+
+  it('refuses a tap that creates resources where createTaps is off, and opens the rest (R9)', async () => {
+    const clock = new FakeClock()
+    const host = new TapHost({
+      context: { ...hostContext(clock), createTaps: false },
+      claim: async () => ({ slot: 0, release: async () => {} }),
+      clock,
+    })
+    const creating = fakeTap(clock)
+    const adapter = {
+      ...creating.adapter,
+      creates: 'a dyetest-* SQS queue subscribed to the topic',
+    }
+    const error = (await host.open(adapter, spec('events')).catch((e) => e)) as DyeTapError
+    expect(error).toBeInstanceOf(DyeTapError)
+    expect(error.message).toBe(
+      'Watching sns events needs a dyetest-* SQS queue subscribed to the topic, and dye-test doesn\'t create anything in environment "dev" (createTaps is off).\nTo let dye-test create its own dyetest-* tap resources there, set createTaps: true on the environment.',
+    )
+    expect(creating.calls.open).toBe(0)
+    // A reader that creates nothing, like Kinesis, still opens.
+    const reader = fakeTap(clock, { service: 'kinesis' })
+    expect((await host.open(reader.adapter, spec('orders'))).label).toBe('sns orders')
   })
 
   it('turns an open failure into a DyeTapError, and tries again next time', async () => {

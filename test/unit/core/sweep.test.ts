@@ -24,7 +24,7 @@ async function session(
   connector = fakeConnector(),
 ): Promise<Session> {
   const config = {
-    environments: { local: { region: 'us-east-1', localstack: true } },
+    environments: { local: { region: 'us-east-1', localstack: true, createTaps: true } },
     defaultEnvironment: 'local',
     allowedAccounts: [],
     ...extra,
@@ -183,5 +183,16 @@ describe('sweep', () => {
       ],
     }
     expect(await autoSweep(on, broken)).toBeUndefined()
+  })
+
+  it("doesn't sweep taps where createTaps is off, but still replays ledgers with auto: all", async () => {
+    const noTaps = { environments: { local: { region: 'us-east-1', localstack: true } } }
+    const filters: SweepFilter[] = []
+    expect(await autoSweep(await session(noTaps), deps(filters))).toBeUndefined()
+    clearConfigCache()
+    const all = await autoSweep(await session({ ...noTaps, sweep: { auto: 'all' } }), deps(filters))
+    expect(all?.taps).toEqual([])
+    expect(all?.ledgers).toEqual([])
+    expect(filters).toEqual([])
   })
 })

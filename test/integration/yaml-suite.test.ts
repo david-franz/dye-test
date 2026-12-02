@@ -23,7 +23,9 @@ beforeAll(async () => {
   await dir.write(
     'dye.config.ts',
     configSource({
-      environments: { local: { region: REGION, localstack: { endpoint }, vars: { topic } } },
+      environments: {
+        local: { region: REGION, localstack: { endpoint }, createTaps: true, vars: { topic } },
+      },
       defaultEnvironment: 'local',
       allowedAccounts: [],
       scenarios: ['e2e/*.dye.yaml'],

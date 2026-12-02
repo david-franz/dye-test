@@ -74,7 +74,7 @@ export const sku = defineFixture('sku', {
 `,
   )
   const base = {
-    environments: { local: { region: REGION, localstack: { endpoint }, vars } },
+    environments: { local: { region: REGION, localstack: { endpoint }, createTaps: true, vars } },
     defaultEnvironment: 'local',
     allowedAccounts: [],
     fixtures: ['fixtures.ts'],

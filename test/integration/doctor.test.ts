@@ -29,7 +29,12 @@ beforeAll(async () => {
   const config = configSource(
     {
       environments: {
-        local: { region: REGION, localstack: { endpoint }, vars: { ...names, stage: 'doctor' } },
+        local: {
+          region: REGION,
+          localstack: { endpoint },
+          createTaps: true,
+          vars: { ...names, stage: 'doctor' },
+        },
       },
       defaultEnvironment: 'local',
       allowedAccounts: [],

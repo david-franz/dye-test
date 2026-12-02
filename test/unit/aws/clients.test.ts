@@ -1,18 +1,28 @@
 import { GetObjectCommand, HeadObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { SNSClient, SubscribeCommand } from '@aws-sdk/client-sns'
 import {
+  CreateQueueCommand,
   PurgeQueueCommand,
   SendMessageCommand,
   SetQueueAttributesCommand,
   SQSClient,
 } from '@aws-sdk/client-sqs'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ALLOWLISTS, checkCommand, ownQueue, ownSubscriptions } from '../../../src/aws/allowlist'
+import {
+  ALLOWLISTS,
+  allowlistFor,
+  CREATING,
+  checkCommand,
+  ownQueue,
+  ownSubscriptions,
+} from '../../../src/aws/allowlist'
 import {
   CONNECT_TIMEOUT_MS,
   clientConfig,
   clientFor,
   describeTarget,
   guardClient,
+  setClientPolicy,
 } from '../../../src/aws/clients'
 import { DyeGuardError } from '../../../src/core/errors'
 import { createLogger } from '../../../src/core/log'
@@ -180,6 +190,45 @@ describe('clientFor', () => {
     const other = clientFor({ awsConfig: b, account: '1', log }, 'sqs', (c) => new SQSClient(c))
     expect(again).toBe(first)
     expect(other).not.toBe(first)
+  })
+
+  it("can't create anything where the environment doesn't allow taps (R9)", async () => {
+    const { sent, config } = offline()
+    setClientPolicy(config, { createTaps: false })
+    const ctx = { awsConfig: config, account: '1', log }
+    const sqs = clientFor(ctx, 'sqs', (c) => new SQSClient(c))
+    const queue = {
+      QueueName: 'dyetest-me-abc123-11111111-0',
+      tags: { 'dye-test:managed': 'true' },
+    }
+    await expect(sqs.send(new CreateQueueCommand(queue))).rejects.toThrow(
+      "dye-test blocked sqs:CreateQueue: this environment doesn't let dye-test create resources (createTaps is off, R9)",
+    )
+    const sns = clientFor(ctx, 'sns', (c) => new SNSClient(c))
+    await expect(
+      sns.send(
+        new SubscribeCommand({
+          TopicArn: 'arn:aws:sns:us-east-1:111111111111:events',
+          Protocol: 'sqs',
+          Endpoint: 'arn:aws:sqs:us-east-1:111111111111:dyetest-me-abc123-11111111-0',
+        }),
+      ),
+    ).rejects.toThrow('createTaps is off, R9')
+    expect(sent).toHaveLength(0)
+    // Sources still work.
+    await expect(
+      sqs.send(new SendMessageCommand({ QueueUrl: QUEUE, MessageBody: 'x' })),
+    ).rejects.toThrow('offline')
+
+    for (const [service, commands] of Object.entries(CREATING)) {
+      const narrow = allowlistFor(service as never, { createTaps: false })
+      for (const command of commands ?? []) {
+        expect(() => checkCommand(service as never, command, queue, narrow)).toThrow('R9')
+      }
+      expect(allowlistFor(service as never, { createTaps: true })).toBe(
+        ALLOWLISTS[service as keyof typeof ALLOWLISTS],
+      )
+    }
   })
 
   it('gives every client the allowlist', async () => {

@@ -30,6 +30,7 @@ export function hostContext(clock: FakeClock): HostContextBase {
     clock,
     owner: 'tester',
     hostTag: 'abc123',
+    createTaps: true,
     warmupMs: 10_000,
     pollIntervalMs: 2_000,
     heartbeatMs: 300_000,

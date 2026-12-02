@@ -68,6 +68,11 @@ export interface TapHostContext extends Omit<AdapterContext, 'signal'> {
   heartbeatMs: number
   /** How far before a run's start its window begins (spec §7.5). */
   leadMs: number
+  /**
+   * Whether taps may create resources (queues, subscriptions, rules) in this environment. Taps
+   * whose adapter `creates` are refused without it (spec §1.4 R9).
+   */
+  createTaps: boolean
   /** Where readers that read from the past start: the lead before the earliest active run. */
   since(): number
   /** Claims the first free slot for a resource name base, e.g. `dyetest-me-abc123-1f2e3d4c`. */
@@ -119,6 +124,12 @@ export interface SweepAction {
 
 /** A service that can be tapped (spec §15). */
 export interface TapAdapter extends ServiceAdapter {
+  /**
+   * What opening a tap creates in the account, for taps that create resources: "an SQS queue
+   * subscribed to the topic". Such taps only open where the environment allows `createTaps`
+   * (spec §1.4 R9). Readers that create nothing (Kinesis) leave it unset.
+   */
+  readonly creates?: string
   /** Taps with equal identity share one resource and reader. */
   identity(target: Resolved, options: TapOptions): string
   /** Opens a tap that pushes every observation to `sink`. */

@@ -163,7 +163,9 @@ beforeAll(async () => {
     'dye.config.ts',
     configSource(
       {
-        environments: { local: { region: REGION, localstack: { endpoint }, vars: { stage } } },
+        environments: {
+          local: { region: REGION, localstack: { endpoint }, createTaps: true, vars: { stage } },
+        },
         defaultEnvironment: 'local',
         allowedAccounts: [],
         defaults: { within: '10s' },

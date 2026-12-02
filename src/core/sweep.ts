@@ -233,17 +233,19 @@ async function flowTargets(session: Session, ctx: TapHostContext): Promise<Resol
 
 /**
  * The automatic sweep at startup (spec §11.3), per `sweep.auto`: `taps` (the default) removes your
- * own stale taps, `all` also replays your own dead runs' ledgers, `off` does nothing. Problems are
- * warnings: they never stop a test run.
+ * own stale taps, `all` also replays your own dead runs' ledgers, `off` does nothing. Taps are only
+ * swept where the environment allows `createTaps`: elsewhere dye-test made none, and the role may
+ * not be allowed to list queues. Problems are warnings: they never stop a test run.
  */
 export async function autoSweep(
   session: Session,
   deps: SweepDeps,
 ): Promise<SweepReport | undefined> {
   const mode = session.loaded.config.sweep?.auto ?? 'taps'
-  if (mode === 'off') return undefined
+  const taps = session.environment.createTaps
+  if (mode === 'off' || (mode === 'taps' && !taps)) return undefined
   try {
-    return await sweep(session, deps, { tapsOnly: mode === 'taps' })
+    return await sweep(session, deps, taps ? { tapsOnly: mode === 'taps' } : { ledgerOnly: true })
   } catch (error) {
     session.log.warn(`automatic sweep failed: ${errorSummary(error)}`)
     return undefined

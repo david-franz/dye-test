@@ -24,6 +24,7 @@ const env = (overrides: Partial<ResolvedEnvironment> = {}): ResolvedEnvironment 
   accountId: '111111111111',
   vars: {},
   allowedAccounts: ['111111111111'],
+  createTaps: false,
   ...overrides,
 })
 

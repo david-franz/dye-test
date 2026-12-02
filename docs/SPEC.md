@@ -55,6 +55,7 @@ In priority order. Where two goals conflict, the earlier one wins.
 2. **Safe in shared environments.**
    - Concurrent runs don't interfere, whether on one machine, several machines or by different people.
    - It refuses to run against accounts that aren't explicitly allowed.
+   - It creates nothing in an environment unless that environment allows it (`createTaps`).
    - It cleans up after itself, including after crashes.
 3. **Says where it broke.** A failure names the last checkpoint reached and the first one missed, with evidence.
 4. **Records per-hop timing**, using timestamps AWS assigns where they exist.
@@ -89,6 +90,7 @@ These are invariants. Each one needs an automated test (§18). Rules R3–R5 are
 - **R6.** Only delete application data dye-test wrote itself, either by exact key (and version) or through a registered fixture delete hook.
 - **R7.** Keep reads on shared Kinesis streams within a fixed budget (§9.4).
 - **R8.** Sweep never removes another owner's resources unless explicitly told to, and then only resources older than a threshold.
+- **R9.** Create nothing in an environment that doesn't set `createTaps: true`: no queues, subscriptions or rules. Taps that would create resources refuse to open there, and the session's clients refuse the commands that create them (`sqs:CreateQueue`, `sqs:TagQueue`, `sns:Subscribe`, `sns:ConfirmSubscription`), whatever asks. Sending test data to sources is still allowed; it creates data, not infrastructure.
 
 ---
 
@@ -236,6 +238,7 @@ interface EnvironmentConfig {
   endpoint?: string                        // other emulators
   vars?: Vars                              // free-form values: ${vars.stage}, ctx.vars.stage
   ready?: ReadyCheck[]                     // readiness gate (§4.5)
+  createTaps?: boolean                     // let dye-test create its own tap resources here (R9); default false
 }
 
 interface ApiConfig {
@@ -995,6 +998,8 @@ The CLI always uses one in-process tap host for all of its scenarios.
 
 ### 9.3 SNS tap
 
+An SNS tap creates a queue and a subscription, so it only opens in environments with `createTaps: true` (R9). Elsewhere it fails with a `DyeTapError` that names the setting.
+
 **Resources.** One SQS queue per (host, owner, topic, filter, slot):
 
 - **Name:** `dyetest-<owner>-<host>-<hash8(topicArn + filter)>-<slot>`, with a `.fifo` suffix for FIFO topics.
@@ -1154,7 +1159,7 @@ Sweep runs as `dye sweep`, and automatically at startup: in the test runners' gl
 
 - **Dry runs:** `--dry-run` lists what would be removed without deleting anything.
 - **Other owners:** `--all-owners` requires `--older-than`.
-- **Automatic sweep:** `sweep.auto` defaults to `'taps'`, which removes only your own stale taps. `'all'` also replays your own local ledger. Problems in the automatic sweep are warnings; they never stop a run.
+- **Automatic sweep:** `sweep.auto` defaults to `'taps'`, which removes only your own stale taps. `'all'` also replays your own local ledger. Taps are only swept automatically where `createTaps` is on: elsewhere dye-test created none, and the role may not be allowed to list queues. `dye sweep` always tries. Problems in the automatic sweep are warnings; they never stop a run.
 - **Ledgers:** only those whose entries are all yours and for the current environment, unless `--all-owners`.
 - **Output:** one line per thing removed (or, with `--dry-run`, that would be), and exit code 1 if anything failed.
 
@@ -1192,7 +1197,7 @@ Global flags: `--env <name>`, `--profile <name>`, `--config <path>`. Every comma
 
 Interactive; `--yes` accepts every default. It never overwrites an existing file without asking, and with `--yes` it skips files that exist. It needs no credentials and prints no banner.
 
-1. **Environments:** reads `~/.aws/config` and offers an environment for each account your profiles reach, with the profile's region. You name the ones you want (`dev`, `staging`); an account you don't name isn't added, so `--yes` never adds an account to `allowedAccounts`. `local` (LocalStack) is offered too, and is the default environment when chosen.
+1. **Environments:** reads `~/.aws/config` and offers an environment for each account your profiles reach, with the profile's region. You name the ones you want (`dev`, `staging`); an account you don't name isn't added, so `--yes` never adds an account to `allowedAccounts`. `local` (LocalStack) is offered too, and is the default environment when chosen. Only `local` gets `createTaps: true`.
 2. **Style:** asks TypeScript or YAML-only.
 3. **Writes:**
    - `dye.config.ts`;
@@ -1235,7 +1240,7 @@ Scenarios are found, loaded and checked before anything touches AWS: before cred
 | HTTP API | a request to `baseUrl`; any response counts as reachable |
 | LocalStack | `GET /_localstack/health` on the endpoint |
 
-`--probe-taps` also creates and deletes a probe queue (`dyetest-probe-<owner>-…`, tagged like a tap queue, so sweep removes it if doctor dies) to check tap permissions. Given scenario paths, `doctor` doubles as a dry run: it resolves every target and runs the guard without injecting anything.
+It prints whether the environment allows `createTaps`. Where it does, `--probe-taps` also creates and deletes a probe queue (`dyetest-probe-<owner>-…`, tagged like a tap queue, so sweep removes it if doctor dies) to check tap permissions. Given scenario paths, `doctor` doubles as a dry run: it resolves every target and runs the guard without injecting anything.
 
 - **Output:** one line per check (`✓`, `✗`, or `-` for skipped), naming the flows and scenario lines that use each resource, then a count. The exit code is 1 if any check failed.
 - **Targets known only during a run,** such as one that uses `${dye}`, are listed as skipped. Flow names in scenarios are covered by checking the flow's own resources.
@@ -1264,7 +1269,7 @@ dye tail kinesis://orders-in-dev --since 10m --partition-key <key>
 ```
 
 - **Output:** messages go to stdout, one per line in `json` format, so `dye tail … --format json | jq` works. The banner and status lines go to stderr.
-- **SNS warm-up:** a new SNS tap prints `tap warming up (10s)…` until it's live. Reused taps start immediately.
+- **SNS warm-up:** a new SNS tap prints `tap warming up (10s)…` until it's live. Reused taps start immediately. Like any SNS tap, it needs `createTaps` (R9).
 - **Reads:** Kinesis reads stay within the read budget (§9.4).
 - **Exit:** Ctrl-C releases the tap. Its leased queue stays for reuse.
 

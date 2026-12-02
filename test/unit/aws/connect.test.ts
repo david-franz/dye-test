@@ -17,6 +17,7 @@ const dev: ResolvedEnvironment = {
   accountId: '111111111111',
   vars: {},
   allowedAccounts: ['111111111111'],
+  createTaps: false,
 }
 
 describe('awsConnector.connect', () => {

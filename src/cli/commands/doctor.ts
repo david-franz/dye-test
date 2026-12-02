@@ -59,6 +59,11 @@ export async function doctorCommand(
   const env = deps.env ?? process.env
   const session = await sessions.get({ ...sessionRequest(globals), processEnv: env })
   io.out(formatBanner(session))
+  io.out(
+    session.environment.createTaps
+      ? 'taps: createTaps is on, so dye-test may create its own dyetest-* queues and subscriptions here'
+      : 'taps: createTaps is off, so dye-test creates nothing here',
+  )
   const lines: DoctorLine[] = []
   const print = (line: DoctorLine) => {
     lines.push(line)
@@ -97,7 +102,13 @@ export async function doctorCommand(
   )
   for (const line of checked) print(line)
 
-  if (options.probeTaps) {
+  if (options.probeTaps && !session.environment.createTaps) {
+    print({
+      status: 'skipped',
+      what: 'tap queues',
+      detail: "createTaps is off, so dye-test won't create a probe queue",
+    })
+  } else if (options.probeTaps) {
     const who: ProbeOwner = { owner: session.owner, hostTag: hostTag() }
     try {
       const name = await probeTapQueue(ctx, who)

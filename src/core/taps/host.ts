@@ -46,6 +46,16 @@ interface Waiter {
 
 const DEFAULT_LIMITS: BufferLimits = { maxCount: 5_000, maxAgeMs: 120_000 }
 
+/** R9: a tap that would create resources, in an environment that doesn't allow it. */
+function refuseCreate(adapter: TapAdapter, spec: TapSpec, context: TapHostContext): DyeTapError {
+  return new DyeTapError(
+    `Watching ${spec.service} ${spec.target.name} needs ${adapter.creates}, and dye-test doesn't create anything in environment "${context.environment.name}" (createTaps is off).`,
+    {
+      hint: 'To let dye-test create its own dyetest-* tap resources there, set createTaps: true on the environment.',
+    },
+  )
+}
+
 /** One spelling per path, so `$.body['id']` and `$.body.id` register the same value. */
 function normalize(path: string): string {
   return formatPath(parsePath(path))
@@ -104,6 +114,8 @@ export class TapHost implements TapService {
 
   async open(adapter: TapAdapter, spec: TapSpec): Promise<TapInfo> {
     if (this.#closed) throw new DyeTapError('The tap host is closed.')
+    if (adapter.creates && !this.#context.createTaps)
+      throw refuseCreate(adapter, spec, this.#context)
     const identity = `${adapter.service}|${adapter.identity(spec.target, spec.options)}|${decodeKey(spec.options.decode)}`
     let pending = this.#taps.get(identity)
     if (!pending) {

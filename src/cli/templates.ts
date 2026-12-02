@@ -26,7 +26,8 @@ const q = (value: string) => `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'
 
 function environmentLine(env: InitEnvironment): string {
   const parts = [`region: ${q(env.region)}`]
-  if (env.localstack) parts.push('localstack: true')
+  // LocalStack is somewhere dye-test may create its own tap queues; real AWS isn't, until allowed.
+  if (env.localstack) parts.push('localstack: true', 'createTaps: true')
   if (env.accountId) parts.push(`accountId: ${q(env.accountId)}`)
   parts.push(`vars: { stage: ${q(env.name)} }`)
   const key = /^[A-Za-z_$][\w$]*$/.test(env.name) ? env.name : q(env.name)
