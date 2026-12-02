@@ -1182,9 +1182,9 @@ Global flags: `--env <name>`, `--profile <name>`, `--config <path>`. Every comma
 
 ### 13.1 `init`
 
-Interactive; `--yes` accepts every default. It never overwrites an existing file without asking.
+Interactive; `--yes` accepts every default. It never overwrites an existing file without asking, and with `--yes` it skips files that exist. It needs no credentials and prints no banner.
 
-1. **Environments:** reads `~/.aws/config` and offers environments built from your profiles (account id, region). You name them (`dev`, `staging`), and `local` (LocalStack) is offered too.
+1. **Environments:** reads `~/.aws/config` and offers an environment for each account your profiles reach, with the profile's region. You name the ones you want (`dev`, `staging`); an account you don't name isn't added, so `--yes` never adds an account to `allowedAccounts`. `local` (LocalStack) is offered too, and is the default environment when chosen.
 2. **Style:** asks TypeScript or YAML-only.
 3. **Writes:**
    - `dye.config.ts`;
@@ -1193,8 +1193,8 @@ Interactive; `--yes` accepts every default. It never overwrites an existing file
 4. **Vitest:** if Vitest is installed and you chose TypeScript, writes a separate `vitest.e2e.config.ts` (§7.11), and offers to add a `test:e2e` script to `package.json`.
 5. **Optional extras:**
    - `docker-compose.localstack.yml`, pinned to a LocalStack 4.x tag;
-   - a CI template (`--ci github` or `--ci gitlab`, §16.2);
-   - the example IAM policy, with your account ids filled in.
+   - a CI template (`--ci github` writes `.github/workflows/dye-e2e.yml`, `--ci gitlab` writes `.gitlab-ci.yml`, §16.2), for the first real-AWS environment, or LocalStack if there is none;
+   - the example IAM policy as `dye-test-policy.json`, with your account ids filled in.
 
 ### 13.2 `run`
 
@@ -1219,13 +1219,17 @@ Output is plain (no colours or spinners) when stdout isn't a terminal or `CI` is
 | --- | --- |
 | Kinesis stream | `DescribeStreamSummary` |
 | SNS topic | `GetTopicAttributes` |
-| SQS queue | `GetQueueUrl` / `GetQueueAttributes` |
-| S3 bucket | `HeadBucket` |
+| SQS queue | `GetQueueUrl` (`GetQueueAttributes` stays limited to dye-test's own queues) |
+| S3 bucket | `HeadBucket` (needs `s3:ListBucket`) |
 | DynamoDB table | `DescribeTable` |
 | HTTP API | a request to `baseUrl`; any response counts as reachable |
 | LocalStack | `GET /_localstack/health` on the endpoint |
 
-`--probe-taps` also creates and deletes a probe queue to check tap permissions. Given scenario paths, `doctor` doubles as a dry run: it resolves every target and runs the guard without injecting anything.
+`--probe-taps` also creates and deletes a probe queue (`dyetest-probe-<owner>-…`, tagged like a tap queue, so sweep removes it if doctor dies) to check tap permissions. Given scenario paths, `doctor` doubles as a dry run: it resolves every target and runs the guard without injecting anything.
+
+- **Output:** one line per check (`✓`, `✗`, or `-` for skipped), naming the flows and scenario lines that use each resource, then a count. The exit code is 1 if any check failed.
+- **Targets known only during a run,** such as one that uses `${dye}`, are listed as skipped. Flow names in scenarios are covered by checking the flow's own resources.
+- **Scenario problems** (what `validate` reports) are failed checks.
 
 ### 13.4 `sweep`
 
@@ -1398,18 +1402,18 @@ interface TapHandle {
 
 The services themselves don't change. What the environment needs:
 
-**An IAM role or SSO permission set for test runs.** An example policy ships as `docs/iam/dye-test-policy.json`. All actions below are prefixed with their service (`sqs:`, `sns:`, `kinesis:`, …).
+**An IAM role or SSO permission set for test runs.** An example policy ships as `docs/iam/dye-test-policy.json` (for account `123456789012`), and `dye init` writes it with your account ids. Its resources are wildcards within each account; narrow them to the resources your tests use. All actions below are prefixed with their service (`sqs:`, `sns:`, `kinesis:`, …).
 
 | Feature | Actions | Resources |
 | --- | --- | --- |
 | Always | `sts:GetCallerIdentity` | `*` |
 | SNS taps (queues) | `sqs:CreateQueue`, `DeleteQueue`, `GetQueueUrl`, `GetQueueAttributes`, `SetQueueAttributes`, `ReceiveMessage`, `DeleteMessage`, `TagQueue`, `ListQueueTags` | `arn:aws:sqs:<region>:<account>:dyetest-*` |
 | | `sqs:ListQueues` | `*` |
-| SNS taps (subscriptions) | `sns:Subscribe`, `Unsubscribe`, `GetSubscriptionAttributes`, `ConfirmSubscription`, `ListSubscriptionsByTopic` | the topics you observe |
+| SNS taps (subscriptions) | `sns:Subscribe`, `Unsubscribe`, `GetSubscriptionAttributes`, `ConfirmSubscription`, `ListSubscriptionsByTopic`, and `GetTopicAttributes` for `doctor` | the topics you observe |
 | Kinesis taps | `kinesis:DescribeStreamSummary`, `ListShards`, `GetShardIterator`, `GetRecords` | the streams you observe |
-| Sources | `kinesis:PutRecord`, `sqs:SendMessage`, `sns:Publish`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
+| Sources | `kinesis:PutRecord`, `sqs:GetQueueUrl`, `sqs:SendMessage`, `sns:Publish`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
 | Auto-cleanup | `s3:DeleteObject`, `s3:DeleteObjectVersion`, `dynamodb:DeleteItem` | the same sources |
-| Lookups | `s3:GetObject` (also covers `HeadObject`), `s3:ListBucket` (so a missing object is a 404, not a 403), `dynamodb:GetItem` | the checkpoints |
+| Lookups | `s3:GetObject` (also covers `HeadObject`), `s3:ListBucket` (so a missing object is a 404, not a 403; also covers `doctor`'s `HeadBucket`), `dynamodb:GetItem` | the checkpoints |
 | Signed HTTP | `execute-api:Invoke` | the APIs |
 | KMS-encrypted resources | `kms:GenerateDataKey` (writes), `kms:Decrypt` (reads) | the keys |
 | S3 ledger (optional) | `s3:GetObject`, `PutObject`, `DeleteObject`, `ListBucket` | the ledger bucket |
@@ -1513,8 +1517,8 @@ Each milestone ends with its exit check passing in CI.
 | **M1** Core + HTTP | Config, `.dye/` and layering; environment selection; credentials with profile detection; account guard; readiness gate; `login` and `env`; run context; ids and dyes; durations, paths, matchers; `eventually` (fixed and backoff intervals); cleanup registry; fixtures and local ledger; trace and console output; error formatting; HTTP client with SigV4; `run.fetch`; `dye.run()` | A TypeScript test creates a fixture over HTTP, `eventually`-asserts, cleans up and prints a trace, against a local HTTP stub. It also does the same through an openapi-fetch client using `run.fetch` |
 | **M2** AWS sources + lookups | Resource resolution and ARN guard; command allowlist middleware; Kinesis, SQS, SNS, S3 and DynamoDB puts (S3 and DynamoDB auto-cleanup; ledger descriptors); Kinesis readback; DynamoDB and S3 lookups; `run.aws.config` | LocalStack integration tests for every adapter |
 | **M3** Taps | Tap host; SNS tap (create, lease, lock, heartbeat, warm-up, confirm, FIFO, prefix filter); Kinesis tap (shard selection, read budget, backoff, resharding); ring buffer and near misses; `never`; sweep of taps and ledger (`dye sweep`); `dye tail`; broker with Vitest and Jest setups | Two concurrent processes on one topic both pass on LocalStack; a killed run is cleaned up by sweep; `tail` shows live messages; Vitest workers share one tap through the broker. (Measuring warm-up on real AWS moved to M5.) |
-| **M4** YAML + CLI | Schema (zod → JSON Schema); loader with line/column errors; interpolation; every step type, including `aws`, `run` and nested `eventually`; reserved OpenAPI syntax rejected with a clear message; flows from YAML; `run`, `validate`, `doctor`, `init` (with CI and LocalStack templates); JSON and JUnit reporters; `yamlSuite`; S3 ledger | The README's YAML example runs against LocalStack through the CLI, on both GitHub Actions and GitLab CI |
-| **M5** Prove + release | Reference stack; real-AWS e2e suite, including measuring SNS warm-up; dogfood on a real pipeline; IAM policy file; docs; publish 0.1.0 | Reference flow passes on real AWS in TypeScript and YAML |
+| **M4** YAML + CLI | Schema (zod → JSON Schema); loader with line/column errors; interpolation; every step type, including `aws`, `run` and nested `eventually`; reserved OpenAPI syntax rejected with a clear message; flows from YAML; `run`, `validate`, `doctor`, `init` (with CI and LocalStack templates); the example IAM policy file; JSON and JUnit reporters; `yamlSuite`; S3 ledger | The README's YAML example runs against LocalStack through the CLI, on GitHub Actions (GitLab CI is checked by the user) |
+| **M5** Prove + release | Reference stack; real-AWS e2e suite, including measuring SNS warm-up; dogfood on a real pipeline; the IAM policy checked on real AWS; docs; publish 0.1.0 | Reference flow passes on real AWS in TypeScript and YAML |
 
 **0.2:** OpenAPI operation calls in YAML (§8.2), with optional response checking against the schema.
 

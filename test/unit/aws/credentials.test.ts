@@ -55,6 +55,7 @@ describe('readProfiles', () => {
         'sso_session = acme',
         'sso_account_id = 111111111111',
         'sso_role_name = Developer',
+        'region = ap-southeast-2',
         '[profile ci]',
         'role_arn = arn:aws:iam::222222222222:role/ci/TestRunner',
         'source_profile = default',
@@ -68,8 +69,14 @@ describe('readProfiles', () => {
     const profiles = (await readProfiles()).sort((a, b) => a.name.localeCompare(b.name))
     expect(profiles).toEqual([
       { name: 'ci', accountId: '222222222222', roleName: 'TestRunner', sso: false },
-      { name: 'default', sso: false },
-      { name: 'dev', accountId: '111111111111', roleName: 'Developer', sso: true },
+      { name: 'default', region: 'us-east-1', sso: false },
+      {
+        name: 'dev',
+        accountId: '111111111111',
+        roleName: 'Developer',
+        region: 'ap-southeast-2',
+        sso: true,
+      },
       { name: 'static', sso: false },
     ])
   })

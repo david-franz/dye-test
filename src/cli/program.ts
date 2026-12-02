@@ -6,7 +6,9 @@ import type { EnvironmentConnector } from '../core/ports'
 import { SessionCache } from '../core/session'
 import type { SweepDeps } from '../core/sweep'
 import { version } from '../version'
+import { type DoctorOptions, doctorCommand } from './commands/doctor'
 import { type GlobalOptions, showEnvironment, useEnvironment } from './commands/env'
+import { type InitOptions, initCommand } from './commands/init'
 import { login, type Spawn } from './commands/login'
 import { INTERRUPTED, type RunCommandOptions, runCommand } from './commands/run'
 import { type SweepCommandOptions, sweepCommand } from './commands/sweep'
@@ -145,6 +147,27 @@ export function createProgram(deps: ProgramDeps = {}): Command {
         } finally {
           interrupt?.done()
         }
+      }),
+    )
+
+  program
+    .command('init')
+    .description('set up dye-test in this project')
+    .option('-y, --yes', 'take every default; never overwrite a file')
+    .option('--ci <provider>', 'also write a CI template: github or gitlab')
+    .action(
+      guarded(io, async (options: InitOptions) => {
+        await initCommand(options, io)
+      }),
+    )
+
+  program
+    .command('doctor [paths...]')
+    .description('check that an environment is ready to test against')
+    .option('--probe-taps', 'also create and delete a tap queue, to check tap permissions')
+    .action(
+      guarded(io, async (paths: string[], options: DoctorOptions, command: Command) => {
+        await doctorCommand(paths, options, sessions, io, globals(command))
       }),
     )
 

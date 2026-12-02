@@ -5,6 +5,8 @@ export interface AwsProfile {
   name: string
   accountId?: string
   roleName?: string
+  /** The profile's default region, if it sets one. */
+  region?: string
   /** Signs in through IAM Identity Center (SSO), so `aws sso login` applies. */
   sso: boolean
 }
@@ -28,6 +30,7 @@ export async function readProfiles(): Promise<AwsProfile[]> {
         : fromArn.roleName
           ? { roleName: fromArn.roleName }
           : {}),
+      ...(values.region ? { region: values.region } : {}),
       sso: Boolean(values.sso_session || values.sso_start_url),
     })
   }

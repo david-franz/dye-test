@@ -44,9 +44,11 @@ export const ALLOWLISTS: Readonly<Record<Service, Allowlist>> = {
     TagQueue: (input) => ownQueue(input),
     DeleteQueue: (input) => ownQueue(input),
   },
-  // Publishing, and subscriptions from dye-test's own queues (R4's one allowed change).
+  // Publishing, and subscriptions from dye-test's own queues (R4's one allowed change). Doctor
+  // reads a topic's attributes to check it exists (spec §13.3).
   sns: {
     Publish: true,
+    GetTopicAttributes: true,
     Subscribe: (input) =>
       input.Protocol === 'sqs' && arnResource(input.Endpoint).startsWith(PREFIX)
         ? undefined
@@ -60,8 +62,9 @@ export const ALLOWLISTS: Readonly<Record<Service, Allowlist>> = {
         ? undefined
         : `${String(input.SubscriptionArn)} isn't a subscription dye-test has seen on one of its own queues`,
   },
-  // Puts, lookups and deletes of exactly what was written (R6). Never bucket configuration (R4).
-  s3: { PutObject: true, HeadObject: true, GetObject: true, DeleteObject: true },
+  // Puts, lookups and deletes of exactly what was written (R6), and doctor's HeadBucket. Never
+  // bucket configuration (R4).
+  s3: { PutObject: true, HeadObject: true, GetObject: true, DeleteObject: true, HeadBucket: true },
   dynamodb: { DescribeTable: true, PutItem: true, GetItem: true, DeleteItem: true },
 }
 
