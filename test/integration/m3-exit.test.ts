@@ -9,7 +9,7 @@
 
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { readdir } from 'node:fs/promises'
+import { mkdir, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { HeadObjectCommand } from '@aws-sdk/client-s3'
 import { ListSubscriptionsByTopicCommand, PublishCommand } from '@aws-sdk/client-sns'
@@ -176,7 +176,10 @@ function printed(proc: ChildProcess, stream: 'stdout' | 'stderr', text: string):
 
 describe('M3 exit check', () => {
   it('runs two test processes against one topic at the same time, both passing', async () => {
-    const env = envFor(owners.pair)
+    // Both processes wait for each other with their taps open, so their leases overlap.
+    const barrier = join(dir.path, 'barrier')
+    await mkdir(barrier, { recursive: true })
+    const env = { ...envFor(owners.pair), TAP_RUN_BARRIER: barrier, TAP_RUN_PARTIES: '2' }
     const [first, second] = await Promise.all([
       child(['test/integration/children/tap-run.ts', 'first'], env).done,
       child(['test/integration/children/tap-run.ts', 'second'], env).done,
