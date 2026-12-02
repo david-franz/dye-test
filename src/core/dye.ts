@@ -1,10 +1,12 @@
+import { resolve } from 'node:path'
 import { type CheckpointMap, type Flow, isFlow, type SourceMap } from './flow'
 import type { EnvironmentConnector } from './ports'
 import { ensureReady, formatReadyResult } from './ready'
+import { writeRunReport } from './report/json'
 import type { DyeSpec } from './run/ids'
-import { executeRun, type Run, type RunResult } from './run/run'
+import { executeRun, type Run, type RunReport, type RunResult, reportOf } from './run/run'
 import { runInitFor } from './runs'
-import { SessionCache } from './session'
+import { type Session, SessionCache } from './session'
 import type { Duration } from './time/duration'
 
 export interface RunOptions {
@@ -47,17 +49,37 @@ export function createDye(
       options.env ? { env: { name: options.env, source: 'options' } } : {},
     )
     for (const result of await ensureReady(session)) session.log.info(formatReadyResult(result))
-    return executeRun(
-      runInitFor(session, {
-        name: options.name ?? currentTestName() ?? flow?.name ?? 'dye run',
-        ...(flow ? { flow } : {}),
-        ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
-        ...(options.dyes ? { dyes: options.dyes } : {}),
-      }),
-      fn,
-    )
+    const init = runInitFor(session, {
+      name: options.name ?? currentTestName() ?? flow?.name ?? 'dye run',
+      ...(flow ? { flow } : {}),
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+      ...(options.dyes ? { dyes: options.dyes } : {}),
+    })
+    try {
+      const result = await executeRun(init, fn)
+      await writeReport(session, result.report)
+      return result
+    } catch (error) {
+      const report = reportOf(error)
+      if (report) await writeReport(session, report)
+      throw error
+    }
   }
   return { run: run as Dye['run'] }
+}
+
+/** Tests write a JSON report when the config sets `report.dir` (spec §14). */
+async function writeReport(session: Session, report: RunReport): Promise<void> {
+  const settings = session.loaded.config.report
+  if (!settings?.dir) return
+  try {
+    await writeRunReport(resolve(session.loaded.root, settings.dir), report, {
+      account: session.info.accountId,
+      ...(settings.payloads ? { payloads: settings.payloads } : {}),
+    })
+  } catch (error) {
+    session.log.warn(`couldn't write the run's report: ${(error as Error).message}`)
+  }
 }
 
 /**

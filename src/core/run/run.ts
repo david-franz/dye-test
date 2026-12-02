@@ -48,7 +48,7 @@ import type { TapInfo, TapService } from '../taps/types'
 import { type Clock, systemClock } from '../time/clock'
 import { type Duration, formatDuration, parseDuration } from '../time/duration'
 import { type CleanupOutcome, colorEnabled, formatRun, type RunSummary } from '../trace/format'
-import { Trace, type TraceEntry } from '../trace/trace'
+import { type Timestamp, Trace, type TraceEntry } from '../trace/trace'
 import { describeExchange, ExchangeRecorder, type HttpExchange } from './exchanges'
 import { createRunId, type DyeSpec, defaultOwner, generateDye, sanitizeOwner } from './ids'
 import { PollTimeout, poll } from './poll'
@@ -142,9 +142,26 @@ export interface FixtureOptions {
 /** An API client's settings, before the run adds its marker, signal and recorder. */
 export type ApiClientSpec = Omit<HttpClientInit, 'marker' | 'signal' | 'recorder'>
 
+/** What a checkpoint saw, kept for the JSON report (spec §14). */
+export interface ReportObservation {
+  checkpoint: string
+  /** `matched`: what reach returned. `near-miss`: correlated, but failed match. `seen`: broke a never. */
+  kind: 'matched' | 'near-miss' | 'seen'
+  at: Timestamp
+  body?: unknown
+  attributes?: Readonly<Record<string, string>>
+  meta: Readonly<Record<string, unknown>>
+  /** Why a near miss didn't match. */
+  problem?: string
+}
+
+/** Near misses kept per checkpoint: enough to diagnose, not the whole topic. */
+const NEAR_MISSES_KEPT = 5
+
 export interface RunReport extends RunSummary {
   runId: string
   exchanges: readonly HttpExchange[]
+  observations: readonly ReportObservation[]
   /** Things worth knowing that didn't fail the run, such as a latency `warnOver` (spec §8.5). */
   warnings: readonly string[]
   error?: { name: string; message: string }
@@ -231,6 +248,8 @@ export interface RunInit {
   cleanupTimeout?: Duration
   /** Print the trace for passing runs too (spec §14). Failures always carry it. */
   printTrace?: 'always' | 'failures'
+  /** Aborts the run from outside, as the CLI does on Ctrl-C. Cleanup still runs (spec §11.1). */
+  signal?: AbortSignal
   /** Hosts the run's taps (spec §9). Without it, tap checkpoints can't be used. */
   taps?: TapService
   /** How far before the run's start its tap window begins. Default 5s (spec §7.5). */
@@ -272,6 +291,7 @@ class RunContext implements Run {
   #tapState: TapRunState | undefined
   #phase: 'body' | 'cleanup' = 'body'
   readonly warnings: string[] = []
+  readonly observed: ReportObservation[] = []
 
   constructor(init: RunInit, clock: Clock) {
     const owner = sanitizeOwner(init.owner ?? defaultOwner())
@@ -438,6 +458,18 @@ class RunContext implements Run {
     return data
   }
 
+  #observe(kind: ReportObservation['kind'], o: Observation, problem?: string): void {
+    this.observed.push({
+      checkpoint: o.checkpoint,
+      kind,
+      at: o.at,
+      ...(o.body !== undefined ? { body: o.body } : {}),
+      attributes: o.attributes,
+      meta: o.meta,
+      ...(problem !== undefined ? { problem } : {}),
+    })
+  }
+
   [INTERNALS](): RunInternals {
     return {
       create: (spec) => this.#create(spec),
@@ -596,6 +628,7 @@ class RunContext implements Run {
       }
       entry.detail.attempts = success.attempts
       this.trace.succeed(entry, observation.at)
+      this.#observe('matched', observation)
       return observation
     } catch (error) {
       if (!(error instanceof PollTimeout)) throw error
@@ -644,7 +677,11 @@ class RunContext implements Run {
     if (!outcome.timedOut) {
       const observations = outcome.matched.slice(0, count)
       this.trace.succeed(entry, observations.at(-1)?.at)
+      for (const o of observations) this.#observe('matched', o)
       return observations
+    }
+    for (const miss of outcome.nearMisses.slice(0, NEAR_MISSES_KEPT)) {
+      this.#observe('near-miss', miss.observation, miss.problem)
     }
     const diagnosis = await state.taps.diagnose({
       tapId: info.tapId,
@@ -715,6 +752,7 @@ class RunContext implements Run {
     })
     const seen = outcome.matched[0]
     if (seen) {
+      this.#observe('seen', seen)
       const at = seen.at.ms - this.startedAt
       const lines = [
         `seen at ${at < 0 ? '' : '+'}${formatDuration(at)}: ${show(seen.body, 120)}`,
@@ -773,6 +811,7 @@ class RunContext implements Run {
       if (error instanceof PollTimeout) return
       throw error
     }
+    this.#observe('seen', found)
     const lines = [`found: ${show(found.body ?? found.meta, 120)}`]
     this.trace.fail(entry, lines.join('\n'))
     throw new DyeAssertionError(`never "${id}" ${lines.join('\n')}`)
@@ -1205,6 +1244,11 @@ export async function executeRun<T, S extends SourceMap = NoRefs, C extends Chec
 ): Promise<RunResult<T>> {
   const clock = init.clock ?? systemClock
   const run = new RunContext(init as RunInit, clock)
+  const external = init.signal
+  const onAbort = () =>
+    run.abort(external?.reason ?? new DyeError('interrupted', 'The run was interrupted.'))
+  if (external?.aborted) onAbort()
+  else external?.addEventListener('abort', onAbort, { once: true })
   const startedAt = clock.now()
   const timeoutMs =
     init.timeout !== undefined ? parseDuration(init.timeout, 'timeout') : DEFAULTS.runTimeoutMs
@@ -1233,6 +1277,7 @@ export async function executeRun<T, S extends SourceMap = NoRefs, C extends Chec
     failure = { error }
   } finally {
     stopTimer.abort()
+    external?.removeEventListener('abort', onAbort)
   }
   // The run's registrations go before cleanup: cleanup never waits on a tap.
   await init.taps?.end(run.id).catch((error: unknown) => {
@@ -1263,6 +1308,7 @@ export async function executeRun<T, S extends SourceMap = NoRefs, C extends Chec
     cleanup,
     ...(ledgerKept ? { ledgerFile: ledgerKept } : {}),
     exchanges: run.recorder.all,
+    observations: run.observed,
     warnings: run.warnings,
     ...(failure ? { error: describeError(failure.error) } : {}),
   }

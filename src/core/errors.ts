@@ -8,6 +8,7 @@ export type DyeErrorCode =
   | 'tap'
   | 'http'
   | 'cleanup'
+  | 'interrupted'
 
 export interface DyeErrorOptions {
   /** What to do about it, shown on its own line after the message. */

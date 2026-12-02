@@ -8,6 +8,7 @@ import type { SweepDeps } from '../core/sweep'
 import { version } from '../version'
 import { type GlobalOptions, showEnvironment, useEnvironment } from './commands/env'
 import { login, type Spawn } from './commands/login'
+import { INTERRUPTED, type RunCommandOptions, runCommand } from './commands/run'
 import { type SweepCommandOptions, sweepCommand } from './commands/sweep'
 import { type TailOptions, tail } from './commands/tail'
 import { validate } from './commands/validate'
@@ -28,6 +29,28 @@ function interruptSignal(): { signal: AbortSignal; done: () => void } {
   const stop = () => controller.abort()
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  return {
+    signal: controller.signal,
+    done: () => {
+      process.off('SIGINT', stop)
+      process.off('SIGTERM', stop)
+    },
+  }
+}
+
+/**
+ * Ctrl-C for `dye run` (spec §11.1): the first SIGINT or SIGTERM aborts the running scenarios,
+ * which still clean up; a second one exits at once.
+ */
+function cleanupSignal(io: CliIo): { signal: AbortSignal; done: () => void } {
+  const controller = new AbortController()
+  const stop = () => {
+    if (controller.signal.aborted) process.exit(INTERRUPTED)
+    io.err('dye: interrupted; cleaning up (press Ctrl-C again to exit now)')
+    controller.abort()
+  }
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
   return {
     signal: controller.signal,
     done: () => {
@@ -95,6 +118,33 @@ export function createProgram(deps: ProgramDeps = {}): Command {
     .action(
       guarded(io, async (options: SweepCommandOptions, command: Command) => {
         await sweepCommand(options, sessions, io, globals(command), sweepDeps)
+      }),
+    )
+
+  const collect = (value: string, previous: string[] = []) => [...previous, value]
+  program
+    .command('run [paths...]')
+    .description("run YAML scenarios (default: the config's scenarios)")
+    .option('--var <key=value>', 'override a var; repeatable', collect)
+    .option('--tag <tag>', 'only scenarios with this tag; repeatable', collect)
+    .option('--grep <text>', 'only scenarios whose name contains this')
+    .option('--concurrency <n>', 'scenarios at a time', '4')
+    .option('--reporter <name>', 'console, json or junit; repeatable', collect)
+    .option('--out <dir>', 'where reports go (default .dye/runs)')
+    .option('--bail', 'stop starting scenarios after the first failure')
+    .option('--trace <when>', 'print traces always or only for failures')
+    .option('--skip-ready', 'skip the readiness checks')
+    .action(
+      guarded(io, async (paths: string[], options: RunCommandOptions, command: Command) => {
+        const interrupt = deps.signal ? undefined : cleanupSignal(io)
+        try {
+          await runCommand(paths, options, sessions, io, globals(command), {
+            sweep: sweepDeps,
+            signal: deps.signal ?? (interrupt as { signal: AbortSignal }).signal,
+          })
+        } finally {
+          interrupt?.done()
+        }
       }),
     )
 

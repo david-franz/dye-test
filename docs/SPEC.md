@@ -1303,10 +1303,21 @@ When a run fails:
   cleanup   sku deleted
 ```
 
-- **JSON reports:** the CLI always writes `.dye/runs/<runId>.json`; tests write it when `report.dir` is set. A report holds the run id, scenario, environment, account, status, timings, every trace entry, matched and near-miss observations, cleanup results, warnings (such as a latency `warnOver`) and errors.
+- **JSON reports:** the CLI always writes `.dye/runs/<runId>.json` (or under `--out`, or `report.dir`); tests write it when `report.dir` is set. A report holds the run id, scenario, environment, account, status, timings, every trace entry, matched and near-miss observations, cleanup results, warnings (such as a latency `warnOver`) and errors:
+
+  ```text
+  { version: 1, runId, name, scenario?: { name, file }, environment, account, localstack?,
+    status, startedAt, durationMs, entries, observations, cleanup, warnings, error?,
+    exchanges, ledgerFile? }
+  observation: { checkpoint, kind: matched | near-miss | seen, at, body?, attributes?, meta, problem? }
+  ```
+
+  - `matched` is what a `reach` returned; `near-miss` is an observation that correlated but failed `match`, with the reason in `problem` (up to five per checkpoint); `seen` is what broke a `never`.
+  - `exchanges` are the run's HTTP requests and responses.
+  - `--reporter json` also writes `report.json` next to the runs: one entry per scenario, with its status, run id and report file.
 - **Errors and reports:** a run that fails throws its error with the trace appended, and the error also carries the run's report, which the CLI's reporters read.
-- **JUnit XML** (CLI only): one test case per scenario. The failure message is the "stuck between" summary, and the trace goes in system-out. Under Vitest or Jest, use the runner's own JUnit reporter; the trace is in the error message.
-- **Payloads:** reports include payloads for observations that matched or near-missed (`report.payloads: 'matched'`), or none (`'none'`).
+- **JUnit XML** (CLI only): `junit.xml` in the report directory, with one test case per scenario and the scenario's file as its class name. The failure message is the "stuck between" summary, and the trace goes in system-out. Under Vitest or Jest, use the runner's own JUnit reporter; the trace is in the error message.
+- **Payloads:** reports include payloads for observations that matched or near-missed (`report.payloads: 'matched'`), or none (`'none'`). With `'none'`, observations keep only their metadata, and exchanges lose their request and response bodies.
 - **Logging:** `DYE_LOG=debug` logs every AWS command (name and target, without payloads) and the tap host's activity.
 
 ---

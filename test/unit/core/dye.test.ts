@@ -1,3 +1,5 @@
+import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearConfigCache } from '../../../src/core/config/load'
 import { createDye, currentTestName } from '../../../src/core/dye'
@@ -126,6 +128,49 @@ describe('dye.run', () => {
     expect((error as Error).message).toContain('still failing after 5s')
     expect(Date.now() - started).toBeGreaterThanOrEqual(4_900)
   }, 10_000)
+
+  it('writes a JSON report for passing and failing runs when report.dir is set', async () => {
+    clearConfigCache()
+    const file = await dir.write(
+      'dye.config.ts',
+      configSource({ ...BASIC_CONFIG, report: { dir: 'reports', payloads: 'none' } }),
+    )
+    vi.stubEnv('DYE_CONFIG', file)
+    const dye = createDye(fakeConnector())
+    const passed = await dye.run(() => 'ok', { name: 'passes' })
+    const failed = await dye
+      .run(
+        () => {
+          throw new Error('broken')
+        },
+        { name: 'fails' },
+      )
+      .catch((e: unknown) => e as Error)
+    expect(failed).toBeInstanceOf(Error)
+
+    const read = async (runId: string) =>
+      JSON.parse(await readFile(join(dir.path, 'reports', `${runId}.json`), 'utf8'))
+    expect(await read(passed.report.runId)).toMatchObject({
+      version: 1,
+      name: 'passes',
+      status: 'passed',
+      account: '000000000000',
+    })
+    const files = await readdir(join(dir.path, 'reports'))
+    expect(files).toHaveLength(2)
+    const other = files.find((f) => f !== `${passed.report.runId}.json`) as string
+    expect(await read(other.replace(/\.json$/, ''))).toMatchObject({
+      name: 'fails',
+      status: 'failed',
+      error: { message: expect.stringContaining('broken') },
+    })
+  })
+
+  it('writes no report without report.dir', async () => {
+    const dye = createDye(fakeConnector())
+    await dye.run(() => {})
+    expect(await readdir(dir.path)).toEqual(['dye.config.ts'])
+  })
 
   it('fails every run fast once connecting has failed', async () => {
     const connector = fakeConnector({

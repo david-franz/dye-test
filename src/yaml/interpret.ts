@@ -1,4 +1,4 @@
-import { dirname } from 'node:path'
+import { dirname, relative } from 'node:path'
 import { checkpointFor } from '../aws/targets'
 import type { CheckpointRef } from '../core/adapters'
 import type { Fixture, FixtureContext, Json } from '../core/cleanup/fixture'
@@ -8,6 +8,7 @@ import { DyeAssertionError, DyeConfigError, prefixMessage } from '../core/errors
 import type { Flow } from '../core/flow'
 import { loadFlowRegistry } from '../core/flow-registry'
 import { getPath } from '../core/match/path'
+import { writeRunReport } from '../core/report/json'
 import {
   executeRun,
   type RunInternals,
@@ -241,6 +242,10 @@ export interface ScenarioOptions {
   printTrace?: 'always' | 'failures'
   print?: (text: string) => void
   env?: NodeJS.ProcessEnv
+  /** Aborts the run (Ctrl-C in the CLI); its cleanup still runs. */
+  signal?: AbortSignal
+  /** Writes the run's JSON report here (spec §14). */
+  reportDir?: string
 }
 
 export interface ScenarioResult {
@@ -249,6 +254,8 @@ export interface ScenarioResult {
   /** Why it was skipped. */
   reason?: string
   report?: RunReport
+  /** Where the JSON report went. */
+  reportFile?: string
   error?: unknown
   value?: ScenarioValue
 }
@@ -310,12 +317,14 @@ export async function runScenario(
     ...(scenario.dyes ? { dyes: scenario.dyes } : {}),
     vars: { ...scenario.vars, ...session.environment.vars, ...options.vars },
   })
+  let result: ScenarioResult
   try {
-    const result = await executeRun(
+    const run = await executeRun(
       {
         ...init,
         ...(options.printTrace ? { printTrace: options.printTrace } : {}),
         ...(options.print ? { print: options.print } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       },
       (run) =>
         interpret(run as AnyRun, scenario, {
@@ -324,9 +333,22 @@ export async function runScenario(
           projectRoot: session.loaded.root,
         }),
     )
-    return { scenario, status: 'passed', report: result.report, value: result.value }
+    result = { scenario, status: 'passed', report: run.report, value: run.value }
   } catch (error) {
     const report = reportOf(error)
-    return { scenario, status: 'failed', error, ...(report ? { report } : {}) }
+    result = { scenario, status: 'failed', error, ...(report ? { report } : {}) }
   }
+  if (options.reportDir && result.report) {
+    result.reportFile = await writeRunReport(options.reportDir, result.report, {
+      scenario: {
+        name: scenario.name,
+        file: relative(session.loaded.root, scenario.file) || scenario.file,
+      },
+      account: session.info.accountId,
+      ...(session.loaded.config.report?.payloads
+        ? { payloads: session.loaded.config.report.payloads }
+        : {}),
+    })
+  }
+  return result
 }
