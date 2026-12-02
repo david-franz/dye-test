@@ -36,8 +36,11 @@ function run(command: string, args: string[], cwd: string, env = process.env): s
  * Windows won't spawn npm.cmd without one, and a shell would split paths that contain spaces.
  */
 function npm(args: string[], cwd: string, env = process.env): string {
+  // Under `npm publish --dry-run` (prepublishOnly), npm passes its settings down; the smoke test's
+  // own pack and install must really happen.
+  const { npm_config_dry_run: _dryRun, npm_config_tag: _tag, ...own } = env
   const cli = process.env.npm_execpath
-  return cli ? run(process.execPath, [cli, ...args], cwd, env) : run('npm', args, cwd, env)
+  return cli ? run(process.execPath, [cli, ...args], cwd, own) : run('npm', args, cwd, own)
 }
 
 /** A bin the project installed, the way `npx` finds it. */

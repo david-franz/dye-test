@@ -45,3 +45,18 @@ If integration tests start timing out across the board, including ones that only
 - Code in `src/core/` must not import `@aws-sdk/*`. Biome enforces this.
 - Every hard rule in spec §1.4 needs a test.
 - Run `npm run changeset` for any change users will notice, and describe it in a sentence.
+
+## Releasing
+
+dye-test is in prerelease mode (`.changeset/pre.json`): versions are `0.1.0-alpha.N`, and `publishConfig` sends them to npm's `next` tag, so `npm install dye-test` doesn't pick them up by accident.
+
+For each change users will notice, run `npm run changeset` and describe it in a sentence. Then, to publish an alpha:
+
+1. Make sure CI is green on Linux, macOS and Windows, and run `npm run test:integration` against a fresh LocalStack.
+2. `npx changeset version` bumps the version (`0.1.0-alpha.1`, …) and updates `CHANGELOG.md`. Commit that.
+3. `npm login` once, then `npm publish --tag next`. Say the tag explicitly: npm 11's dry run ignores `publishConfig.tag`. `prepublishOnly` runs `npm run check` and `npm run smoke` first, so nothing unchecked gets published. `npm publish --dry-run --tag next` shows what would go up.
+4. Check it: `npm view dye-test dist-tags`, and `npm install --save-dev dye-test@next` in a scratch project.
+
+The GitHub repository must be public before the first publish, or the links on npm's page won't work for anyone else.
+
+For 0.1.0 itself (M6): `npx changeset pre exit`, `npx changeset version`, remove `"tag": "next"` from `publishConfig` so it goes to `latest`, and publish.
