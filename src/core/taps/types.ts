@@ -64,6 +64,8 @@ export interface TapHostContext extends Omit<AdapterContext, 'signal'> {
   warmupMs: number
   /** Kinesis: one GetRecords per shard this often (spec §9.4). */
   pollIntervalMs: number
+  /** CloudWatch Logs: one FilterLogEvents per log group this often (spec §9.8). */
+  logsPollIntervalMs: number
   /** How often a held tap refreshes its heartbeat tag. */
   heartbeatMs: number
   /** How far before a run's start its window begins (spec §7.5). */
@@ -90,6 +92,12 @@ export interface TapHandle {
   coversFrom(): number
   /** Kinesis: start reading the shards a hint needs. */
   include?(hint: TapHint): Promise<void>
+  /**
+   * The values live runs are waiting for on this tap, whenever they change. A reader that can
+   * filter on the service's side (CloudWatch Logs) uses them, and looks back over the runs' window
+   * for values new to it. Correctness never depends on it: the host still correlates.
+   */
+  watch?(values: readonly string[]): void
   /** Stops reading while no run is active. Nothing is lost: queues retain and streams replay. */
   pause(): void
   resume(): void

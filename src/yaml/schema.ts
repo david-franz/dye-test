@@ -84,7 +84,8 @@ const putStep = z
   .strict()
 
 const observeFields = {
-  correlate: path.optional(),
+  // `contains`: the dye anywhere in the message, for log lines (spec §7.5).
+  correlate: z.union([path, z.literal('contains')]).optional(),
   equals: z.union([z.string(), z.number()]).optional(),
   match: z.unknown().optional(),
   key: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { TapBuffer } from '../../../src/core/taps/buffer'
+import { CONTAINS, TapBuffer } from '../../../src/core/taps/buffer'
 import { dyeElsewhere, dyePaths } from '../../../src/core/taps/near-miss'
 import type { TapObservation } from '../../../src/core/taps/types'
 
@@ -38,6 +38,21 @@ describe('TapBuffer', () => {
     expect(seqs(b.correlated('$.body.id', 'b', 0, 0))).toEqual([2])
     b.add(obs('m3', { id: 'b' }))
     expect(seqs(b.correlated('$.body.id', 'b', 2, 0))).toEqual([3])
+  })
+
+  it('correlates by contains: the value anywhere in a text or JSON body', () => {
+    const b = buffer()
+    b.add(obs('m1', '2026-12-02 got order dye-123 for sku-9'))
+    b.add(obs('m2', { level: 'INFO', event: { order: { id: 'dye-123' } } }))
+    b.add(obs('m3', 'another order dye-456'))
+    b.register('run', CONTAINS, 'dye-123')
+    expect(seqs(b.correlated(CONTAINS, 'dye-123', 0, 0))).toEqual([1, 2])
+    b.add(obs('m4', { message: 'retrying dye-123' }))
+    expect(seqs(b.correlated(CONTAINS, 'dye-123', 2, 0))).toEqual([4])
+    b.register('other', '$.body.id', 'x')
+    expect(b.registeredValues()).toEqual(['dye-123', 'x'])
+    b.unregister('run')
+    expect(b.registeredValues()).toEqual(['x'])
   })
 
   it('compares numbers as strings, so a numeric dye matches a number field', () => {

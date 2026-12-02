@@ -4,6 +4,13 @@
 
 import { randomBytes } from 'node:crypto'
 import {
+  CloudWatchLogsClient,
+  CreateLogGroupCommand,
+  CreateLogStreamCommand,
+  DeleteLogGroupCommand,
+  PutLogEventsCommand,
+} from '@aws-sdk/client-cloudwatch-logs'
+import {
   CreateTableCommand,
   DeleteTableCommand,
   DynamoDBClient,
@@ -68,6 +75,7 @@ export const plain = {
   s3: new S3Client(config),
   dynamodb: new DynamoDBClient(config),
   eventbridge: new EventBridgeClient(config),
+  logs: new CloudWatchLogsClient(config),
 }
 
 export interface Queue {
@@ -130,6 +138,31 @@ export function localstackResources(label: string) {
           ...(options.raw ? { Attributes: { RawMessageDelivery: 'true' } } : {}),
         }),
       )
+    },
+
+    /** A log group with one stream; `write` logs lines to it now, as a service would. */
+    async logGroup(
+      name: string,
+    ): Promise<{ name: string; write(...lines: string[]): Promise<void> }> {
+      const full = `/${prefix}/${name}`
+      await plain.logs.send(new CreateLogGroupCommand({ logGroupName: full }))
+      await plain.logs.send(
+        new CreateLogStreamCommand({ logGroupName: full, logStreamName: 'app' }),
+      )
+      undo.push(() => plain.logs.send(new DeleteLogGroupCommand({ logGroupName: full })))
+      return {
+        name: full,
+        async write(...lines: string[]) {
+          const now = Date.now()
+          await plain.logs.send(
+            new PutLogEventsCommand({
+              logGroupName: full,
+              logStreamName: 'app',
+              logEvents: lines.map((message, i) => ({ timestamp: now + i, message })),
+            }),
+          )
+        },
+      }
     },
 
     async bus(name: string): Promise<{ name: string; arn: string }> {

@@ -35,8 +35,8 @@ import {
 import type { CheckpointMap, Flow, NoRefs, SourceMap } from '../flow'
 import { createLogger, type Logger } from '../log'
 import { show } from '../match/matcher'
-import { formatPath, parsePath } from '../match/path'
 import type { EnvInfo, SharedLedgerStore, Vars } from '../ports'
+import { normalizeCorrelate } from '../taps/buffer'
 import {
   collectMatches,
   describeMiss,
@@ -907,7 +907,7 @@ class RunContext implements Run {
         `${ref.service} checkpoints need a tap host, which dye.run provides. This run has none.`,
       )
     }
-    const path = formatPath(parsePath(options.correlate ?? spec.correlate))
+    const path = normalizeCorrelate(options.correlate ?? spec.correlate)
     const value = String(options.equals ?? this.dye)
     if (spec.options.filter === 'dye-prefix' && !value.startsWith('dye-')) {
       throw new DyeConfigError(

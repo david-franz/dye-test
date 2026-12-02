@@ -85,6 +85,15 @@
       "Resource": "arn:aws:events:*:123456789012:event-bus/*"
     },
     {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents",
+        "logs:DescribeLogGroups"
+      ],
+      "Resource": "arn:aws:logs:*:123456789012:log-group:*"
+    },
+    {
       "Sid": "S3",
       "Effect": "Allow",
       "Action": [

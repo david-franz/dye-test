@@ -107,6 +107,7 @@
   },
   "dependencies": {
     "@aws-crypto/sha256-js": "^5.2.0",
+    "@aws-sdk/client-cloudwatch-logs": "^3.1182.0",
     "@aws-sdk/client-dynamodb": "^3.1182.0",
     "@aws-sdk/client-eventbridge": "^3.1182.0",
     "@aws-sdk/client-kinesis": "^3.1182.0",

@@ -20,6 +20,8 @@ export const DEFAULTS = {
     /** Emulators deliver to a new subscription at once. */
     emulatorWarmupMs: 1_000,
     kinesisPollIntervalMs: 2_000,
+    /** One FilterLogEvents per log group this often: 0.5 calls a second per group per host. */
+    logsPollIntervalMs: 2_000,
     heartbeatMs: 5 * 60_000,
     maxIdleMs: 2 * 3_600_000,
     /** Windows start this long before the run (spec §7.5). */

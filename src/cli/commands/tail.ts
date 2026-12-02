@@ -115,7 +115,9 @@ export function parseTailOptions(scheme: string, options: TailOptions) {
       throw new DyeConfigError(`${flag} is for Kinesis streams only.`)
     }
   }
-  kinesisOnly('--since', options.since)
+  if (options.since !== undefined && scheme !== 'kinesis' && scheme !== 'logs') {
+    throw new DyeConfigError('--since is for Kinesis streams and log groups only.')
+  }
   kinesisOnly('--partition-key', options.partitionKey)
   if (options.equals !== undefined && options.correlate === undefined) {
     throw new DyeConfigError(
@@ -171,7 +173,7 @@ export async function tail(target: string, options: TailOptions, deps: TailDeps)
   const adapter = deps.tapAdapterFor(parsed.scheme)
   if (!adapter) {
     throw new DyeConfigError(
-      `dye tail watches SNS topics and Kinesis streams; ${parsed.scheme}:// isn't one.`,
+      `dye tail watches SNS topics, Kinesis streams and log groups; ${parsed.scheme}:// isn't one.`,
     )
   }
   const settings = parseTailOptions(parsed.scheme, options)

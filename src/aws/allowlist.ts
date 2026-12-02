@@ -1,6 +1,6 @@
 import { DyeGuardError } from '../core/errors'
 
-export type Service = 'sts' | 'kinesis' | 'sqs' | 'sns' | 's3' | 'dynamodb' | 'eventbridge'
+export type Service = 'sts' | 'kinesis' | 'sqs' | 'sns' | 's3' | 'dynamodb' | 'eventbridge' | 'logs'
 
 /** Checks a command's input. Returns why the call would break a hard rule, or undefined. */
 export type InputRule = (input: Readonly<Record<string, unknown>>) => string | undefined
@@ -73,6 +73,8 @@ export const ALLOWLISTS: Readonly<Record<Service, Allowlist>> = {
   dynamodb: { DescribeTable: true, PutItem: true, GetItem: true, DeleteItem: true },
   // Sending events, and doctor's check that a bus exists (spec §13.3). Never bus configuration (R4).
   eventbridge: { PutEvents: true, DescribeEventBus: true },
+  // Reading log groups, and doctor's check that one exists. Never writing logs or changing groups.
+  logs: { FilterLogEvents: true, DescribeLogGroups: true },
 }
 
 /**

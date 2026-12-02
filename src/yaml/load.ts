@@ -121,9 +121,9 @@ const PUT_FIELDS: Record<string, readonly Scheme[]> = {
 
 /** Reach and never fields that only some checkpoints take (spec §7.4, §7.5). */
 const OBSERVE_FIELDS: Record<string, readonly Scheme[]> = {
-  correlate: ['sns', 'kinesis'],
-  equals: ['sns', 'kinesis'],
-  count: ['sns', 'kinesis'],
+  correlate: ['sns', 'kinesis', 'logs'],
+  equals: ['sns', 'kinesis', 'logs'],
+  count: ['sns', 'kinesis', 'logs'],
   filter: ['sns'],
   partitionKey: ['kinesis'],
   decode: ['sns', 'kinesis', 's3'],
@@ -561,6 +561,10 @@ function checkPut(
   path: readonly PathSegment[],
   problem: Report,
 ): void {
+  if (target.scheme === 'logs') {
+    problem([...path, 'put'], "a log group can't be a source: dye-test only reads logs")
+    return
+  }
   const payloads = ['body', 'item', 'file'].filter((field) => step[field] !== undefined)
   if (payloads.length > 1) {
     problem(path, `a put takes one of body, item or file, not ${payloads.join(' and ')}`)

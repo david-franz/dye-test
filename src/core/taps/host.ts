@@ -1,8 +1,14 @@
 import type { Decode } from '../adapters'
 import { DyeTapError, errorSummary } from '../errors'
-import { formatPath, getPath, parsePath } from '../match/path'
 import type { Clock } from '../time/clock'
-import { type BufferEntry, type BufferLimits, correlationValue, TapBuffer } from './buffer'
+import {
+  type BufferEntry,
+  type BufferLimits,
+  CONTAINS,
+  correlates,
+  normalizeCorrelate,
+  TapBuffer,
+} from './buffer'
 import { dyeElsewhere } from './near-miss'
 import type {
   DiagnoseQuery,
@@ -35,6 +41,8 @@ interface TapState {
   label: string
   handle: TapHandle
   buffer: TapBuffer
+  /** The values last passed to `handle.watch`, joined, to call it only on a change. */
+  watched: string
 }
 
 interface Waiter {
@@ -54,11 +62,6 @@ function refuseCreate(adapter: TapAdapter, spec: TapSpec, context: TapHostContex
       hint: 'To let dye-test create its own dyetest-* tap resources there, set createTaps: true on the environment.',
     },
   )
-}
-
-/** One spelling per path, so `$.body['id']` and `$.body.id` register the same value. */
-function normalize(path: string): string {
-  return formatPath(parsePath(path))
 }
 
 /** Function decodes can't be compared, so each one gets its own tap. */
@@ -144,7 +147,13 @@ export class TapHost implements TapService {
         { cause: error },
       )
     }
-    const state: TapState = { id, label: `${spec.service} ${spec.target.name}`, handle, buffer }
+    const state: TapState = {
+      id,
+      label: `${spec.service} ${spec.target.name}`,
+      handle,
+      buffer,
+      watched: '',
+    }
     this.#byId.set(id, state)
     if (this.#runs.size === 0) handle.pause()
     return state
@@ -168,12 +177,13 @@ export class TapHost implements TapService {
   }
 
   async wait(request: WaitQuery, signal?: AbortSignal): Promise<WaitResult> {
-    const query = { ...request, path: normalize(request.path) }
+    const query = { ...request, path: normalizeCorrelate(request.path) }
     const state = this.#tap(query.tapId)
     const run = this.#runs.get(query.runId)
     if (!run) throw new DyeTapError(`Run ${query.runId} isn't registered with the tap host.`)
     run.taps.add(state.id)
     state.buffer.register(query.runId, query.path, query.value)
+    this.#watch(state)
 
     const collect = (): WaitResult => {
       const entries = state.buffer.correlated(
@@ -215,7 +225,7 @@ export class TapHost implements TapService {
   }
 
   async diagnose(request: DiagnoseQuery): Promise<TapDiagnosis> {
-    const query = { ...request, path: normalize(request.path) }
+    const query = { ...request, path: normalizeCorrelate(request.path) }
     const state = this.#tap(query.tapId)
     const observations = state.buffer.window(query.windowStart).map((e) => e.observation)
     const correlated = state.buffer.correlated(query.path, query.value, 0, query.windowStart)
@@ -224,7 +234,8 @@ export class TapHost implements TapService {
       coversFrom: state.handle.coversFrom(),
       seen: observations.length,
       correlated: correlated.length,
-      elsewhere: dyeElsewhere(observations, query.dyes, query.path),
+      // With `contains`, a dye anywhere in the body already correlates.
+      elsewhere: query.path === CONTAINS ? [] : dyeElsewhere(observations, query.dyes, query.path),
       stats: state.handle.stats(),
     }
   }
@@ -233,7 +244,12 @@ export class TapHost implements TapService {
     const run = this.#runs.get(runId)
     if (!run) return
     this.#runs.delete(runId)
-    for (const tapId of run.taps) this.#byId.get(tapId)?.buffer.unregister(runId)
+    for (const tapId of run.taps) {
+      const state = this.#byId.get(tapId)
+      if (!state) continue
+      state.buffer.unregister(runId)
+      this.#watch(state)
+    }
     if (this.#runs.size === 0) for (const state of this.#byId.values()) state.handle.pause()
   }
 
@@ -268,10 +284,20 @@ export class TapHost implements TapService {
     }
   }
 
+  /** Tells a tap which values runs wait for, when they change. */
+  #watch(state: TapState): void {
+    if (!state.handle.watch) return
+    const values = state.buffer.registeredValues()
+    const key = values.join('\n')
+    if (key === state.watched) return
+    state.watched = key
+    state.handle.watch(values)
+  }
+
   #wake(tapId: string, entry: BufferEntry): void {
     for (const waiter of this.#waiters) {
       if (waiter.tapId !== tapId) continue
-      if (correlationValue(getPath(entry.observation, waiter.path)) === waiter.value) waiter.wake()
+      if (correlates(entry.observation, waiter.path, waiter.value)) waiter.wake()
     }
   }
 }

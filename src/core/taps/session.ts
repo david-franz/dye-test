@@ -11,6 +11,7 @@ import { hostTag, locksDir } from './paths'
 export function tapSettings(session: Session): {
   warmupMs: number
   pollIntervalMs: number
+  logsPollIntervalMs: number
   maxIdleMs: number
 } {
   const taps = session.loaded.config.taps ?? {}
@@ -26,6 +27,10 @@ export function tapSettings(session: Session): {
       taps.kinesisPollInterval !== undefined
         ? parseDuration(taps.kinesisPollInterval, 'taps.kinesisPollInterval')
         : DEFAULTS.taps.kinesisPollIntervalMs,
+    logsPollIntervalMs:
+      taps.logsPollInterval !== undefined
+        ? parseDuration(taps.logsPollInterval, 'taps.logsPollInterval')
+        : DEFAULTS.taps.logsPollIntervalMs,
     maxIdleMs:
       taps.maxIdle !== undefined
         ? parseDuration(taps.maxIdle, 'taps.maxIdle')
@@ -50,6 +55,7 @@ export function tapHostContext(session: Session, clock: Clock = systemClock): Ho
     createTaps: session.environment.createTaps,
     warmupMs: settings.warmupMs,
     pollIntervalMs: settings.pollIntervalMs,
+    logsPollIntervalMs: settings.logsPollIntervalMs,
     heartbeatMs: DEFAULTS.taps.heartbeatMs,
     leadMs: DEFAULTS.taps.leadMs,
   }

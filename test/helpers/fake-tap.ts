@@ -33,6 +33,7 @@ export function hostContext(clock: FakeClock): HostContextBase {
     createTaps: true,
     warmupMs: 10_000,
     pollIntervalMs: 2_000,
+    logsPollIntervalMs: 2_000,
     heartbeatMs: 300_000,
     leadMs: 5_000,
   }
@@ -57,7 +58,14 @@ export function fakeTap(
 ) {
   const service = options.service ?? 'sns'
   const sinks: ((o: TapObservation) => void)[] = []
-  const calls = { open: 0, include: [] as TapHint[], paused: 0, resumed: 0, released: 0 }
+  const calls = {
+    open: 0,
+    include: [] as TapHint[],
+    watched: [] as string[][],
+    paused: 0,
+    resumed: 0,
+    released: 0,
+  }
   const stats: TapStats = { received: 0, throttles: 0, errors: 0 }
   let coversFrom = options.coversFrom ?? clock.now() - 60_000
   let count = 0
@@ -67,6 +75,9 @@ export function fakeTap(
     coversFrom: () => coversFrom,
     async include(hint) {
       calls.include.push(hint)
+    },
+    watch(values) {
+      calls.watched.push([...values])
     },
     pause() {
       calls.paused++

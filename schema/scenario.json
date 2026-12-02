@@ -372,8 +372,16 @@
                 "minLength": 1
               },
               "correlate": {
-                "type": "string",
-                "pattern": "^\\$"
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^\\$"
+                  },
+                  {
+                    "type": "string",
+                    "const": "contains"
+                  }
+                ]
               },
               "equals": {
                 "type": [
@@ -477,8 +485,16 @@
                 "minLength": 1
               },
               "correlate": {
-                "type": "string",
-                "pattern": "^\\$"
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^\\$"
+                  },
+                  {
+                    "type": "string",
+                    "const": "contains"
+                  }
+                ]
               },
               "equals": {
                 "type": [
@@ -1025,8 +1041,16 @@
                 "minLength": 1
               },
               "correlate": {
-                "type": "string",
-                "pattern": "^\\$"
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^\\$"
+                  },
+                  {
+                    "type": "string",
+                    "const": "contains"
+                  }
+                ]
               },
               "equals": {
                 "type": [
@@ -1130,8 +1154,16 @@
                 "minLength": 1
               },
               "correlate": {
-                "type": "string",
-                "pattern": "^\\$"
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^\\$"
+                  },
+                  {
+                    "type": "string",
+                    "const": "contains"
+                  }
+                ]
               },
               "equals": {
                 "type": [

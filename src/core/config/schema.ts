@@ -153,6 +153,7 @@ export const configSchema = z
         warmup: duration.optional(),
         maxIdle: duration.optional(),
         kinesisPollInterval: duration.optional(),
+        logsPollInterval: duration.optional(),
       })
       .strict()
       .optional(),

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { DescribeLogGroupsCommand } from '@aws-sdk/client-cloudwatch-logs'
 import { DescribeTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DescribeEventBusCommand } from '@aws-sdk/client-eventbridge'
 import { DescribeStreamSummaryCommand, KinesisClient } from '@aws-sdk/client-kinesis'
@@ -14,6 +15,7 @@ import { dynamodbAdapter } from './dynamodb'
 import { sendOptions } from './encode'
 import { eventbridgeAdapter, eventbridgeClient } from './eventbridge'
 import { kinesisAdapter } from './kinesis'
+import { logsAdapter, logsClient } from './logs'
 import { explainAwsError } from './resources'
 import { s3Adapter, s3Client } from './s3'
 import { snsAdapter } from './sns'
@@ -55,6 +57,21 @@ const CHECKS: Readonly<Record<Scheme, Check>> = {
       ),
   },
   sqs: { adapter: sqsAdapter, action: 'sqs:GetQueueUrl' },
+  logs: {
+    adapter: logsAdapter,
+    action: 'logs:DescribeLogGroups',
+    call: async (ctx, target) => {
+      const { logGroups = [] } = await logsClient(ctx).send(
+        new DescribeLogGroupsCommand({ logGroupNamePrefix: target.name }),
+        sendOptions(ctx),
+      )
+      if (!logGroups.some((group) => group.logGroupName === target.name)) {
+        throw Object.assign(new Error(`log group ${target.name} not found`), {
+          name: 'ResourceNotFoundException',
+        })
+      }
+    },
+  },
   eventbridge: {
     adapter: eventbridgeAdapter,
     action: 'events:DescribeEventBus',

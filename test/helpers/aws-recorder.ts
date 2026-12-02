@@ -51,6 +51,8 @@ const FORBIDDEN: Record<string, RegExp> = {
   // Bus configuration (R4), creating and deleting buses (R5). Rules are checked by name below.
   eventbridge:
     /^(CreateEventBus|DeleteEventBus|UpdateEventBus|PutPermission|RemovePermission|TagResource|UntagResource|EnableRule|DisableRule|CreateArchive|DeleteArchive|UpdateArchive|StartReplay|CreateEndpoint|DeleteEndpoint|UpdateEndpoint)$/,
+  // Writing logs, or changing log groups and their subscriptions (R4, R5): dye-test only reads.
+  logs: /^(CreateLogGroup|DeleteLogGroup|CreateLogStream|DeleteLogStream|PutLogEvents|PutRetentionPolicy|DeleteRetentionPolicy|PutSubscriptionFilter|DeleteSubscriptionFilter|PutMetricFilter|DeleteMetricFilter|AssociateKmsKey|DisassociateKmsKey|PutDataProtectionPolicy|DeleteDataProtectionPolicy|PutResourcePolicy|DeleteResourcePolicy|TagResource|UntagResource|TagLogGroup|UntagLogGroup)$/,
   // Bucket configuration (R4), creating and deleting buckets (R5), bulk or broad deletes (R6).
   s3: /^(CreateBucket|DeleteBucket.*|PutBucket.*|DeleteObjects|RestoreObject|PutObjectAcl|PutObjectRetention|PutObjectLegalHold|PutObjectTagging)$/,
   // Table settings (R4), creating and deleting tables (R5), changing data dye-test didn't write (R6).

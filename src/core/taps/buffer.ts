@@ -1,4 +1,4 @@
-import { getPath } from '../match/path'
+import { formatPath, getPath, parsePath } from '../match/path'
 import type { TapObservation } from './types'
 
 export interface BufferEntry {
@@ -20,6 +20,30 @@ export function correlationValue(value: unknown): string | undefined {
   if (typeof value === 'string') return value
   if (typeof value === 'number' || typeof value === 'bigint') return String(value)
   return undefined
+}
+
+/**
+ * Correlating by `contains` instead of a path: the value appears anywhere in the observation's
+ * body. For log lines, whose shape the test doesn't choose (spec §7.5). Dyes are long and unique,
+ * so a substring match is safe.
+ */
+export const CONTAINS = 'contains'
+
+/** One spelling per correlate path, so `$.body['id']` and `$.body.id` register the same value. */
+export function normalizeCorrelate(path: string): string {
+  return path === CONTAINS ? CONTAINS : formatPath(parsePath(path))
+}
+
+/** The text `contains` searches: the body as it is when it's text, else as JSON. */
+function bodyText(observation: TapObservation): string {
+  const { body } = observation
+  return typeof body === 'string' ? body : (JSON.stringify(body) ?? '')
+}
+
+/** Whether an observation carries `value`: at `path`, or anywhere in its body for `contains`. */
+export function correlates(observation: TapObservation, path: string, value: string): boolean {
+  if (path === CONTAINS) return value !== '' && bodyText(observation).includes(value)
+  return correlationValue(getPath(observation, path)) === value
 }
 
 /** True for an observation in a run's window, by AWS time or by when it was seen. */
@@ -108,7 +132,7 @@ export class TapBuffer {
       // A late registration, e.g. a value taken from an earlier step: rescan what's buffered.
       const seqs: number[] = []
       for (const entry of this.#entries.values()) {
-        if (correlationValue(getPath(entry.observation, path)) === value) seqs.push(entry.seq)
+        if (correlates(entry.observation, path, value)) seqs.push(entry.seq)
       }
       this.#indexFor(path).set(value, seqs)
     }
@@ -137,6 +161,14 @@ export class TapBuffer {
         this.#index.delete(path)
       }
     }
+  }
+
+  /** Every value live runs have registered, at any path: what a reader may filter for. */
+  registeredValues(): string[] {
+    const values = new Set<string>()
+    for (const byValue of this.#registrations.values())
+      for (const value of byValue.keys()) values.add(value)
+    return [...values].sort()
   }
 
   /** Registered observations with `value` at `path`, after `afterSeq`, in the window. */
@@ -172,14 +204,22 @@ export class TapBuffer {
 
   #indexEntry(entry: BufferEntry): boolean {
     let indexed = false
-    for (const [path, values] of this.#registrations) {
-      const value = correlationValue(getPath(entry.observation, path))
-      if (value === undefined) continue
-      const runs = values.get(value)
-      if (!runs) continue
+    const add = (path: string, value: string, runs: Set<string>) => {
       this.#indexFor(path).get(value)?.push(entry.seq)
       for (const run of runs) entry.pins.add(run)
       indexed = true
+    }
+    for (const [path, values] of this.#registrations) {
+      if (path === CONTAINS) {
+        const text = bodyText(entry.observation)
+        for (const [value, runs] of values)
+          if (value !== '' && text.includes(value)) add(path, value, runs)
+        continue
+      }
+      const value = correlationValue(getPath(entry.observation, path))
+      if (value === undefined) continue
+      const runs = values.get(value)
+      if (runs) add(path, value, runs)
     }
     return indexed
   }

@@ -4,6 +4,7 @@ import type { ParsedTarget } from '../core/uri'
 import { dynamodb } from './dynamodb'
 import { eventbridge } from './eventbridge'
 import { kinesis } from './kinesis'
+import { logs } from './logs'
 import { s3 } from './s3'
 import { sns } from './sns'
 import { sqs } from './sqs'
@@ -27,6 +28,8 @@ export function sourceFor(target: ParsedTarget): SourceRef {
       return dynamodb.table(target.name)
     case 'eventbridge':
       return eventbridge.bus(target.name)
+    case 'logs':
+      throw new DyeConfigError(`logs://${target.name} can't be a source: dye-test only reads logs.`)
   }
 }
 
@@ -75,12 +78,16 @@ export function checkpointFor(target: ParsedTarget, fields: CheckpointFields): C
       )
     case 'eventbridge':
       throw new DyeConfigError(`eventbridge://${target.name} can only be a source for now.`)
+    case 'logs':
+      return logs.group(target.name, {
+        ...(fields.correlate !== undefined ? { correlate: fields.correlate } : {}),
+      })
   }
 }
 
 /** Whether a checkpoint target is read by a tap, which must open before the run acts (spec §7.5). */
 export function isTapTarget(target: ParsedTarget): boolean {
-  return target.scheme === 'sns' || target.scheme === 'kinesis'
+  return target.scheme === 'sns' || target.scheme === 'kinesis' || target.scheme === 'logs'
 }
 
 function required(correlate: string | undefined, target: ParsedTarget): string {

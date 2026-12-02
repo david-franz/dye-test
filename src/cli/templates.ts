@@ -289,6 +289,11 @@ export function iamPolicyTemplate(accounts: readonly string[]): string {
         each((a) => `arn:aws:events:*:${a}:event-bus/*`),
       ),
       statement(
+        'Logs',
+        ['logs:FilterLogEvents', 'logs:DescribeLogGroups'],
+        each((a) => `arn:aws:logs:*:${a}:log-group:*`),
+      ),
+      statement(
         'S3',
         [
           's3:PutObject',

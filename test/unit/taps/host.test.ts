@@ -65,6 +65,31 @@ describe('TapHost', () => {
     expect((await host.open(reader.adapter, spec('orders'))).label).toBe('sns orders')
   })
 
+  it('tells a tap the values runs wait for, when they change', async () => {
+    const clock = new FakeClock()
+    const host = fakeHost(clock)
+    const tap = fakeTap(clock)
+    const { tapId } = await host.open(tap.adapter, spec('events'))
+    await host.begin({ runId: 'r1', startedAt: clock.now() })
+    await host.begin({ runId: 'r2', startedAt: clock.now() })
+    const wait = (runId: string, value: string) =>
+      host.wait({
+        runId,
+        tapId,
+        path: 'contains',
+        value,
+        afterSeq: 0,
+        windowStart: 0,
+        deadline: clock.now(),
+      })
+    await wait('r1', 'dye-a')
+    await wait('r1', 'dye-a')
+    await wait('r2', 'dye-b')
+    await host.end('r1')
+    await host.end('r2')
+    expect(tap.calls.watched).toEqual([['dye-a'], ['dye-a', 'dye-b'], ['dye-b'], []])
+  })
+
   it('turns an open failure into a DyeTapError, and tries again next time', async () => {
     const clock = new FakeClock()
     const host = fakeHost(clock)

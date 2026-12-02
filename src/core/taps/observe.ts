@@ -6,6 +6,7 @@ import { DyeTapError } from '../errors'
 import { describeMismatches, findMismatches } from '../match/matcher'
 import type { Clock } from '../time/clock'
 import { formatDuration } from '../time/duration'
+import { CONTAINS } from './buffer'
 import type { TapDiagnosis, TapInfo, TapService, WaitItem } from './types'
 
 /** What the tap logic needs from a run. */
@@ -127,11 +128,13 @@ export function describeMiss(
   outcome: MatchOutcome,
   query: { path: string; count: number },
 ): string[] {
+  // `contains` reads as "contained the dye", a path as "matched $.body.orderId".
+  const matchedWhat = query.path === CONTAINS ? 'contained the dye' : `matched ${query.path}`
   const lines = [
     [
       `tap live ${formatDuration(Math.max(0, state.clock.now() - diagnosis.createdAt))}`,
       `${plural(diagnosis.seen, 'message')} seen`,
-      `${diagnosis.correlated} matched ${query.path}`,
+      `${diagnosis.correlated} ${matchedWhat}`,
     ].join(' · '),
   ]
   if (query.count > 1 && outcome.matched.length > 0) {
@@ -140,7 +143,7 @@ export function describeMiss(
   const first = outcome.nearMisses[0]
   if (first) {
     lines.push(
-      `near miss: ${plural(outcome.nearMisses.length, 'message')} matched ${query.path} but not \`match\`: ${first.problem}`,
+      `near miss: ${plural(outcome.nearMisses.length, 'message')} ${matchedWhat} but not \`match\`: ${first.problem}`,
     )
   }
   for (const { path, count } of diagnosis.elsewhere.slice(0, 3)) {

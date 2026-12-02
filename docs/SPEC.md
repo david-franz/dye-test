@@ -125,7 +125,7 @@ dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or
 | Import | Contents |
 | --- | --- |
 | `dye-test` | `defineConfig`, `defineFlow`, `defineFixture`, `dye`, types and errors. The core behind it is cloud-neutral; this entry wires in the AWS credential provider and account guard. |
-| `dye-test/aws` | Adapter factories: `kinesis`, `sns`, `sqs`, `s3`, `dynamodb`, `eventbridge`. |
+| `dye-test/aws` | Adapter factories: `kinesis`, `sns`, `sqs`, `s3`, `dynamodb`, `eventbridge`, `logs`. |
 | `dye-test/vitest` | `yamlSuite()` (§7.11). Vitest is an optional peer dependency (3.2 or later), needed only for this import and `dye-test/vitest/setup`. |
 | `dye-test/vitest/setup` | Vitest `globalSetup` module (§7.11). |
 | `dye-test/jest/setup`, `dye-test/jest/teardown` | Jest `globalSetup` and `globalTeardown` modules. |
@@ -156,7 +156,7 @@ The **run context API is the shared layer**. YAML is interpreted into calls on i
 Keep the list short.
 
 - **AWS SDK v3:**
-  - clients: `client-kinesis`, `client-sqs`, `client-sns`, `client-s3`, `client-dynamodb` (with `lib-dynamodb`), `client-eventbridge` and `client-sts`;
+  - clients: `client-kinesis`, `client-sqs`, `client-sns`, `client-s3`, `client-dynamodb` (with `lib-dynamodb`), `client-eventbridge`, `client-cloudwatch-logs` and `client-sts`;
   - `@aws-sdk/credential-providers`;
   - `@smithy/signature-v4`, for signed HTTP requests.
 - **Other libraries:**
@@ -221,7 +221,7 @@ interface DyeConfig {
   scenarios?: string[]                     // default globs for `dye run` (default: **/*.dye.yaml, excluding node_modules)
   dye?: DyeSpec                            // default dye format (§6)
   defaults?: { within?: Duration; interval?: Duration; timeout?: Duration; cleanupTimeout?: Duration }
-  taps?: { warmup?: Duration; maxIdle?: Duration; kinesisPollInterval?: Duration }
+  taps?: { warmup?: Duration; maxIdle?: Duration; kinesisPollInterval?: Duration; logsPollInterval?: Duration }
   ledger?: { s3?: { bucket: string; prefix?: string } }    // local ledger is always on
   sweep?: { auto?: 'taps' | 'all' | 'off'; maxAge?: Duration }
   cleanupFailures?: 'warn' | 'fail'
@@ -324,6 +324,7 @@ Adapters accept a name or an ARN, and resolve names in the environment's region 
 | S3 | bucket name (+ key) | Every request sends `ExpectedBucketOwner` = the environment's account. |
 | DynamoDB | table name or ARN | Used directly. |
 | EventBridge | bus name or ARN | Passed as `EventBusName`; `default` is the default bus. |
+| CloudWatch Logs | log group name or ARN (with or without `:*`) | A name is passed as `logGroupName`; another account's group by its ARN, as `logGroupIdentifier`. |
 
 The partition comes from the ARN returned by the caller-identity check. Names can be functions of `{ environment, vars }` in TypeScript, or contain `${vars.*}` in YAML.
 
@@ -600,9 +601,10 @@ Nothing requires services to read the marker. It is left off when adding it woul
 | `kinesis.stream(name, opts)` | tap (§9.4) | value at `correlate` | `correlate` (required), `partitionKey` (shard hint: a key, or a function of the dyes), `match`, `decode`, `after` | `ApproximateArrivalTimestamp`, 1 ms |
 | `dynamodb.table(name, opts)` | lookup | `GetItem(key)` | `key` (required), `match`, `timestampFrom` (path to an item attribute holding a time), `after` | observation time ± poll interval, or `timestampFrom` |
 | `s3.bucket(name, opts)` | lookup | `HeadObject(key)` | `key` (required), `match`, `decode`, `after` | `LastModified`, 1 s |
+| `logs.group(name, opts)` | tap (§9.8), read-only | `contains` (default): the dye anywhere in the line; or a path into a structured line | `correlate`, `match`, `after` | the log event's timestamp, from the emitting service's clock, 1 ms |
 | HTTP | lookup via `run.eventually` (§7.7) | | | observation time ± interval |
 
-- **`correlate`** is a path (§7.8) into the observation, for example `$.body.orderId` or `$.attributes.correlationId`.
+- **`correlate`** is a path (§7.8) into the observation, for example `$.body.orderId` or `$.attributes.correlationId`. Or it is `contains`: the value appears anywhere in the body (as text, or as JSON). That's the default for log groups, whose lines a test doesn't shape; dyes are long and unique, so a substring match is safe. A timeout says `0 contained the dye` rather than `0 matched <path>`, and "dye found elsewhere" doesn't apply.
 - **`equals`** on `reach` is the expected value; it defaults to the primary dye.
 - **`decode`** is one of:
   - `'auto'` (default): JSON if it parses, otherwise UTF-8 text;
@@ -804,6 +806,7 @@ Each step has exactly one action key. It can also have `id` (default `step<N>`; 
 - `s3://<bucket>/<key>`
 - `dynamodb://<table>`
 - `eventbridge://<bus>` (a source; checkpoints arrive later in M5)
+- `logs://<log group>`, for example `logs:///aws/lambda/reserve-stock` (a checkpoint only; `correlate` defaults to `contains`)
 
 Each accepts a name or an ARN (§4.4). A value without `://` is a flow source or checkpoint name, and needs `flow:`. Targets of `reach` and `never`, and the fields that decide which tap they use (`correlate`, `filter`, `decode`), may only reference `vars`, `env`, `environment`, `run`, `dye` and `dyes`. That way every tap can be opened before the first fixture.
 
@@ -1094,6 +1097,17 @@ When a step times out, the error lists the following for each checkpoint:
 
 Delivery is at-least-once. A message id or sequence number seen again increases `duplicates`; it doesn't count as a new observation. dye-test assumes no ordering between checkpoints.
 
+### 9.8 CloudWatch Logs tap
+
+A log group is read like a Kinesis stream: from the past, within a budget, and creating nothing, so it opens in any environment. It is how dye-test sees a hop through the service that handled it, when the resource itself can't be read without creating something (SNS, EventBridge) or at all (SQS).
+
+- **Reader:** `FilterLogEvents`, one poller per log group per tap host, every `taps.logsPollInterval` (default 2 s). `FilterLogEvents` allows 5–25 calls a second per account (by region), shared by everyone in it.
+- **Window:** from the lead before the earliest active run. Each poll overlaps the last by 60 s, because lines can reach CloudWatch Logs a while after their timestamp; event ids drop the repeats. A poll reads at most five pages, and the next carries on from where it stopped.
+- **Filtering:** the host tells the tap which values runs are waiting for (`TapHandle.watch`). The tap asks for only those lines (`"dye-…"`, or `?"a" ?"b"` for several), and for a value new to it, looks back over the window once. With none (as for `dye tail`), it reads every line. The filter is only an optimisation: the host checks every line itself.
+- **Observations:** `body` is the JSON a line holds (a structured line, or the message part of Lambda's text format, `time\trequest id\tLEVEL\tmessage`), else its text. `meta` has `logGroup`, `logStream` and `eventId`. `at` is the line's timestamp, from the clock of the service that logged it.
+- **Throttling:** backs off as the Kinesis tap does, and counts it.
+- **Later:** Live Tail streams lines instead of polling (15 sessions per account and region, billed per minute). M6 compares the two on real AWS.
+
 ---
 
 ## 10. Trace and timing
@@ -1245,6 +1259,7 @@ Scenarios are found, loaded and checked before anything touches AWS: before cred
 | S3 bucket | `HeadBucket` (needs `s3:ListBucket`) |
 | DynamoDB table | `DescribeTable` |
 | EventBridge bus | `DescribeEventBus` |
+| Log group | `DescribeLogGroups` with the name as prefix |
 | HTTP API | a request to `baseUrl`; any response counts as reachable |
 | LocalStack | `GET /_localstack/health` on the endpoint |
 
@@ -1265,6 +1280,7 @@ Options: `--dry-run`, `--older-than <duration>`, `--all-owners`, `--taps-only`, 
 ```text
 dye tail sns://inventory-events-dev
 dye tail kinesis://orders-in-dev --since 10m --partition-key <key>
+dye tail logs:///aws/lambda/reserve-stock --since 5m --grep dye-
 
 --match <json>              Only messages matching this (subset match, §7.8)
 --correlate <path> --equals <value>
@@ -1272,7 +1288,7 @@ dye tail kinesis://orders-in-dev --since 10m --partition-key <key>
 --paths                     Print every leaf path with its value ($.body.order.id = "…")
 --count <n>                 Exit after n messages
 --format pretty|json        Default pretty; json prints one observation per line
---since <duration>          Kinesis only: start this far back (within the stream's retention)
+--since <duration>          Kinesis and log groups: start this far back
 --partition-key <key>       Kinesis only: read just the shard for this key
 ```
 
@@ -1402,6 +1418,7 @@ interface TapHandle {
   createdAt: number                          // for "tap live 3h12m"
   coversFrom(): number                       // the earliest time it is sure to see a message (§7.5)
   include?(hint: 'all' | { partitionKey: string }): Promise<void>   // Kinesis: shards to read
+  watch?(values: readonly string[]): void   // the values runs wait for, so a reader can filter (logs)
   pause(): void; resume(): void              // while no run is active (§9.1)
   stats(): TapStats                          // received, throttles, errors, last error
   release(): Promise<void>                   // stop reading; leased resources stay
@@ -1436,6 +1453,7 @@ The services themselves don't change. What the environment needs:
 | Kinesis taps | `kinesis:DescribeStreamSummary`, `ListShards`, `GetShardIterator`, `GetRecords` | the streams you observe |
 | Sources | `kinesis:PutRecord`, `sqs:GetQueueUrl`, `sqs:SendMessage`, `sns:Publish`, `events:PutEvents`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
 | Auto-cleanup | `s3:DeleteObject`, `s3:DeleteObjectVersion`, `dynamodb:DeleteItem` | the same sources |
+| Log checkpoints | `logs:FilterLogEvents`, `logs:DescribeLogGroups` (for `doctor`) | the log groups you watch |
 | Lookups | `s3:GetObject` (also covers `HeadObject`), `s3:ListBucket` (so a missing object is a 404, not a 403; also covers `doctor`'s `HeadBucket`), `dynamodb:GetItem` | the checkpoints |
 | Signed HTTP | `execute-api:Invoke` | the APIs |
 | KMS-encrypted resources | `kms:GenerateDataKey` (writes), `kms:Decrypt` (reads) | the keys |
@@ -1490,6 +1508,8 @@ Both platforms need the following:
 | Tap heartbeat | 5 min |
 | Tap `maxIdle` | 2 h |
 | Kinesis tap poll interval | 2 s per shard |
+| Logs tap poll interval | 2 s per log group |
+| Logs tap overlap between polls, for late lines | 60 s (to be measured, M6) |
 | Kinesis tap / `reach` window start | 5 s before run start |
 | Unmatched-observation ring buffer | 2 min or 5,000 per tap |
 | Cleanup timeout | 30 s per entry, 2 min total |
@@ -1590,6 +1610,7 @@ Each milestone ends with its exit check passing in CI.
    - `UpdateShardCount` reshards as AWS does: the parent closes, and its children name it as `ParentShardId`.
    **Found before M5:**
    - EventBridge `PutEvents` on a custom bus works, and a rule delivers to an SQS target (M5 step 2).
+   - CloudWatch Logs `FilterLogEvents` works by `logGroupName`, but LocalStack doesn't accept a name as `logGroupIdentifier` (AWS does), and it ignores `filterPattern`, returning every line. So the logs tap's AWS-side filter is only checked on real AWS (M6); its correctness never depends on it. Live Tail isn't supported (M5 step 3).
    - LocalStack lets a queue be recreated straight after it's deleted; AWS refuses for 60 s (`QueueDeletedRecently`). Taps skip such names (§9.3), which only unit tests can check here.
 4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M6.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
