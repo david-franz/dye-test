@@ -17,6 +17,15 @@
     "localstack"
   ],
   "license": "MIT",
+  "author": "David Franz",
+  "homepage": "https://github.com/david-franz/dye-test#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/david-franz/dye-test.git"
+  },
+  "bugs": {
+    "url": "https://github.com/david-franz/dye-test/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -73,6 +82,7 @@
     "check": "npm run lint && npm run typecheck && npm test && npm run build",
     "localstack:up": "docker compose up -d --wait",
     "localstack:down": "docker compose down",
+    "smoke": "node --import jiti/register scripts/smoke.ts",
     "changeset": "changeset"
   },
   "peerDependencies": {

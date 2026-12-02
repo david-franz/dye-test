@@ -33,3 +33,6 @@ integration:
   script:
     - timeout 120 sh -c 'until curl -sf "$AWS_ENDPOINT_URL/_localstack/health"; do sleep 2; done'
     - npm run test:integration
+    # The packed package, installed in a new project.
+    - npm run build
+    - npm run smoke

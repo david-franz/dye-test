@@ -45,6 +45,8 @@ jobs:
       - name: Start LocalStack
         run: docker compose up -d --wait
       - run: npm run test:integration
+      - name: The packed package, installed in a new project
+        run: npm run build && npm run smoke
       - name: LocalStack logs
         if: failure()
         run: docker compose logs localstack
