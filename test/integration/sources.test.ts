@@ -4,7 +4,7 @@ import { GetItemCommand } from '@aws-sdk/client-dynamodb'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
 import type { Message } from '@aws-sdk/client-sqs'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { dynamodb, kinesis, s3, sns, sqs } from '../../src/aws/index'
+import { dynamodb, eventbridge, kinesis, s3, sns, sqs } from '../../src/aws/index'
 import { clearConfigCache } from '../../src/core/config/load'
 import { DyeConfigError } from '../../src/core/errors'
 import { dye } from '../../src/index'
@@ -28,6 +28,8 @@ let topicCopy: Queue
 let stream: string
 let bucket: string
 let table: string
+let bus: { name: string; arn: string }
+let busCopy: Queue
 
 beforeAll(async () => {
   ;[queue, fifo, stream, bucket, table] = await Promise.all([
@@ -40,6 +42,9 @@ beforeAll(async () => {
   topicArn = (await res.topic('order-events')).arn
   topicCopy = await res.queue('order-events-copy')
   await res.subscribe(topicArn, topicCopy)
+  bus = await res.bus('orders')
+  busCopy = await res.queue('orders-bus-copy')
+  await res.rule(bus.name, { source: ['dye-test.it'] }, busCopy)
 
   dir = await makeTempDir()
   clearConfigCache()
@@ -196,5 +201,49 @@ describe('DynamoDB', () => {
       await run.put(dynamodb.table(arn), { id: run.dye })
       expect((await itemOf(run.dye))?.id?.S).toBe(run.dye)
     })
+  })
+})
+
+describe('EventBridge', () => {
+  it("puts an event whose detail is the payload, which the bus's rules deliver", async () => {
+    const { value } = await dye.run(async (run) => ({
+      dye: run.dye,
+      put: await run.put(
+        eventbridge.bus(bus.name),
+        { orderId: run.dye, qty: 2 },
+        { source: 'dye-test.it', detailType: 'OrderPlaced' },
+      ),
+      label: run.trace.entries.at(-1)?.label,
+    }))
+    const event = JSON.parse((await nextMessage(busCopy.url)).Body ?? '') as {
+      id: string
+      source: string
+      'detail-type': string
+      detail: unknown
+    }
+    expect(event).toMatchObject({
+      id: value.put.meta.eventId,
+      source: 'dye-test.it',
+      'detail-type': 'OrderPlaced',
+      detail: { orderId: value.dye, qty: 2 },
+    })
+    expect(value.label).toBe(`put eventbridge ${bus.name}`)
+  })
+
+  it('takes the bus by ARN, and refuses a put without source and detailType', async () => {
+    await dye.run((run) =>
+      run.put(
+        eventbridge.bus(bus.arn),
+        { orderId: run.dye },
+        { source: 'dye-test.it', detailType: 'X' },
+      ),
+    )
+    expect(JSON.parse((await nextMessage(busCopy.url)).Body ?? '')).toMatchObject({
+      'detail-type': 'X',
+    })
+    const error = await dye
+      .run((run) => run.put(eventbridge.bus(bus.name), { orderId: run.dye }))
+      .catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(DyeConfigError)
   })
 })

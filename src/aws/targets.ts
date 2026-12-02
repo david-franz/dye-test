@@ -2,6 +2,7 @@ import type { CheckpointRef, Decode, SourceRef } from '../core/adapters'
 import { DyeConfigError } from '../core/errors'
 import type { ParsedTarget } from '../core/uri'
 import { dynamodb } from './dynamodb'
+import { eventbridge } from './eventbridge'
 import { kinesis } from './kinesis'
 import { s3 } from './s3'
 import { sns } from './sns'
@@ -24,6 +25,8 @@ export function sourceFor(target: ParsedTarget): SourceRef {
       return s3.bucket(target.name)
     case 'dynamodb':
       return dynamodb.table(target.name)
+    case 'eventbridge':
+      return eventbridge.bus(target.name)
   }
 }
 
@@ -70,6 +73,8 @@ export function checkpointFor(target: ParsedTarget, fields: CheckpointFields): C
       throw new DyeConfigError(
         `sqs://${target.name} can't be a checkpoint: reading a queue would take messages from the service that consumes it (spec §1.4, R3).`,
       )
+    case 'eventbridge':
+      throw new DyeConfigError(`eventbridge://${target.name} can only be a source for now.`)
   }
 }
 

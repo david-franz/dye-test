@@ -284,6 +284,11 @@ export function iamPolicyTemplate(accounts: readonly string[]): string {
         each((a) => `arn:aws:sns:*:${a}:*`),
       ),
       statement(
+        'EventBridgeSources',
+        ['events:PutEvents', 'events:DescribeEventBus'],
+        each((a) => `arn:aws:events:*:${a}:event-bus/*`),
+      ),
+      statement(
         'S3',
         [
           's3:PutObject',

@@ -243,7 +243,7 @@ describe('the example IAM policy', () => {
   })
 
   it("covers every command dye-test's clients may send", async () => {
-    const { ALLOWLISTS } = await import('../../../src/aws/allowlist')
+    const { ALLOWLISTS, iamAction } = await import('../../../src/aws/allowlist')
     const actions = new Set(
       (
         JSON.parse(iamPolicyTemplate([EXAMPLE_ACCOUNT])).Statement as { Action: string[] }[]
@@ -257,7 +257,9 @@ describe('the example IAM policy', () => {
       'sqs:DeleteMessageBatch': 'sqs:DeleteMessage',
     }
     const missing = Object.entries(ALLOWLISTS)
-      .flatMap(([service, list]) => Object.keys(list).map((command) => `${service}:${command}`))
+      .flatMap(([service, list]) =>
+        Object.keys(list).map((command) => iamAction(service as never, command)),
+      )
       .filter((action) => !actions.has(covered[action] ?? action))
     expect(missing).toEqual([])
   })

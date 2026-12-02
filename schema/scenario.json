@@ -323,6 +323,21 @@
                     "pattern": "^\\$\\{[^}]+\\}$"
                   }
                 ]
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              },
+              "detailType": {
+                "type": "string",
+                "minLength": 1
+              },
+              "resources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
               }
             },
             "required": [
@@ -961,6 +976,21 @@
                     "pattern": "^\\$\\{[^}]+\\}$"
                   }
                 ]
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              },
+              "detailType": {
+                "type": "string",
+                "minLength": 1
+              },
+              "resources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
               }
             },
             "required": [

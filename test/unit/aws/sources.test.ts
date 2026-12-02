@@ -1,4 +1,5 @@
 import { DeleteItemCommand, DescribeTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb'
+import { EventBridgeClient, PutEventsCommand } from '@aws-sdk/client-eventbridge'
 import {
   GetRecordsCommand,
   GetShardIteratorCommand,
@@ -13,6 +14,7 @@ import { mockClient } from 'aws-sdk-client-mock'
 import { afterEach, describe, expect, it } from 'vitest'
 import { dynamodbAdapter } from '../../../src/aws/dynamodb'
 import { checkPutOptions, encodePayload, messageAttributes } from '../../../src/aws/encode'
+import { eventbridgeAdapter } from '../../../src/aws/eventbridge'
 import { kinesisAdapter } from '../../../src/aws/kinesis'
 import { awsReplayer } from '../../../src/aws/replay'
 import { s3Adapter } from '../../../src/aws/s3'
@@ -75,8 +77,9 @@ const sns = mockClient(SNSClient)
 const s3 = mockClient(S3Client)
 const documents = mockClient(DynamoDBDocumentClient)
 const tables = mockClient(DynamoDBClient)
+const events = mockClient(EventBridgeClient)
 afterEach(() => {
-  for (const mock of [kinesis, sqs, sns, s3, documents, tables]) mock.reset()
+  for (const mock of [kinesis, sqs, sns, s3, documents, tables, events]) mock.reset()
 })
 
 describe('encoding', () => {
@@ -476,5 +479,78 @@ describe('awsReplayer', () => {
     await expect(
       replay({ service: 's3', command: 'DeleteBucket', input: { Bucket: 'b' } }),
     ).rejects.toThrow("The S3 adapter can't run DeleteBucket.")
+  })
+})
+
+describe('eventbridge', () => {
+  const bus = target('eventbridge', 'orders-bus')
+  const event = { source: 'orders.service', detailType: 'OrderPlaced' }
+
+  it('resolves bus names and ARNs', async () => {
+    const ctx = context()
+    expect(await eventbridgeAdapter.resolve(ctx, 'orders-bus')).toMatchObject({
+      name: 'orders-bus',
+      target: 'orders-bus',
+      arn: 'arn:aws:events:ap-southeast-2:111111111111:event-bus/orders-bus',
+    })
+    const arn = 'arn:aws:events:ap-southeast-2:222222222222:event-bus/shared'
+    expect(await eventbridgeAdapter.resolve(ctx, arn)).toMatchObject({
+      name: 'shared',
+      target: arn,
+      account: '222222222222',
+    })
+    const refused = {
+      ...ctx,
+      guard: {
+        assertArn: () => {
+          throw new DyeGuardError('not allowed')
+        },
+      },
+    }
+    await expect(eventbridgeAdapter.resolve(refused, arn)).rejects.toThrow('not allowed')
+  })
+
+  it('sends one event, with the payload as its detail, and no marker', async () => {
+    events.on(PutEventsCommand).resolves({ FailedEntryCount: 0, Entries: [{ EventId: 'ev-1' }] })
+    const arn = 'arn:aws:dynamodb:ap-southeast-2:111111111111:table/orders'
+    const out = await eventbridgeAdapter.put(
+      context(),
+      bus,
+      input({ orderId: DYE, qty: 2 }, { ...event, resources: [arn] }),
+    )
+    expect(events.commandCalls(PutEventsCommand)[0]?.args[0].input).toEqual({
+      Entries: [
+        {
+          EventBusName: 'orders-bus',
+          Source: 'orders.service',
+          DetailType: 'OrderPlaced',
+          Detail: JSON.stringify({ orderId: DYE, qty: 2 }),
+          Resources: [arn],
+        },
+      ],
+    })
+    expect(out).toEqual({ meta: { eventId: 'ev-1' } })
+  })
+
+  it('fails when the entry failed, though PutEvents answered 200', async () => {
+    events.on(PutEventsCommand).resolves({
+      FailedEntryCount: 1,
+      Entries: [{ ErrorCode: 'MalformedDetail', ErrorMessage: 'Detail is malformed.' }],
+    })
+    await expect(eventbridgeAdapter.put(context(), bus, input({ a: 1 }, event))).rejects.toThrow(
+      'MalformedDetail: Detail is malformed.',
+    )
+  })
+
+  it('needs source, detailType and an object, and refuses options it does not take', async () => {
+    const put = (payload: unknown, options: PutOptions) =>
+      eventbridgeAdapter.put(context(), bus, input(payload, options))
+    await expect(put({ a: 1 }, { source: 'x' })).rejects.toThrow('need source and detailType')
+    await expect(put('text', event)).rejects.toThrow("it becomes the event's detail")
+    await expect(put([1], event)).rejects.toThrow(DyeConfigError)
+    await expect(put({ a: 1 }, { ...event, subject: 'x' })).rejects.toThrow(
+      "EventBridge puts don't take subject: they take source, detailType, resources.",
+    )
+    expect(events.commandCalls(PutEventsCommand)).toHaveLength(0)
   })
 })

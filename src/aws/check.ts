@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { DescribeTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb'
+import { DescribeEventBusCommand } from '@aws-sdk/client-eventbridge'
 import { DescribeStreamSummaryCommand, KinesisClient } from '@aws-sdk/client-kinesis'
 import { HeadBucketCommand } from '@aws-sdk/client-s3'
 import { GetTopicAttributesCommand, SNSClient } from '@aws-sdk/client-sns'
@@ -11,6 +12,7 @@ import { PREFIX } from './allowlist'
 import { clientFor } from './clients'
 import { dynamodbAdapter } from './dynamodb'
 import { sendOptions } from './encode'
+import { eventbridgeAdapter, eventbridgeClient } from './eventbridge'
 import { kinesisAdapter } from './kinesis'
 import { explainAwsError } from './resources'
 import { s3Adapter, s3Client } from './s3'
@@ -53,6 +55,15 @@ const CHECKS: Readonly<Record<Scheme, Check>> = {
       ),
   },
   sqs: { adapter: sqsAdapter, action: 'sqs:GetQueueUrl' },
+  eventbridge: {
+    adapter: eventbridgeAdapter,
+    action: 'events:DescribeEventBus',
+    call: (ctx, target) =>
+      eventbridgeClient(ctx).send(
+        new DescribeEventBusCommand({ Name: target.target }),
+        sendOptions(ctx),
+      ),
+  },
   s3: {
     adapter: s3Adapter,
     action: 's3:HeadBucket',

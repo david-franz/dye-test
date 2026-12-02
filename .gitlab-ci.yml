@@ -26,7 +26,7 @@ integration:
     - name: localstack/localstack:4.14.0
       alias: localstack
       variables:
-        SERVICES: sts,sqs,sns,kinesis,s3,dynamodb
+        SERVICES: sts,sqs,sns,kinesis,s3,dynamodb,events,logs,lambda
   variables:
     # The integration tests, and the dye processes they start, find LocalStack here.
     AWS_ENDPOINT_URL: http://localstack:4566

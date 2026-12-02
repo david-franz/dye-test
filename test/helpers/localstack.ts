@@ -10,6 +10,15 @@ import {
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb'
 import {
+  CreateEventBusCommand,
+  DeleteEventBusCommand,
+  DeleteRuleCommand,
+  EventBridgeClient,
+  PutRuleCommand,
+  PutTargetsCommand,
+  RemoveTargetsCommand,
+} from '@aws-sdk/client-eventbridge'
+import {
   CreateStreamCommand,
   DeleteStreamCommand,
   KinesisClient,
@@ -58,6 +67,7 @@ export const plain = {
   kinesis: new KinesisClient(config),
   s3: new S3Client(config),
   dynamodb: new DynamoDBClient(config),
+  eventbridge: new EventBridgeClient(config),
 }
 
 export interface Queue {
@@ -120,6 +130,41 @@ export function localstackResources(label: string) {
           ...(options.raw ? { Attributes: { RawMessageDelivery: 'true' } } : {}),
         }),
       )
+    },
+
+    async bus(name: string): Promise<{ name: string; arn: string }> {
+      const full = `${prefix}-${name}`
+      const { EventBusArn = '' } = await plain.eventbridge.send(
+        new CreateEventBusCommand({ Name: full }),
+      )
+      undo.push(() => plain.eventbridge.send(new DeleteEventBusCommand({ Name: full })))
+      return { name: full, arn: EventBusArn }
+    },
+
+    /** A rule on a bus that copies matching events to a queue, as an application's rule might. */
+    async rule(bus: string, pattern: Record<string, unknown>, queue: Queue): Promise<string> {
+      const name = `${prefix}-rule-${randomBytes(2).toString('hex')}`
+      await plain.eventbridge.send(
+        new PutRuleCommand({
+          Name: name,
+          EventBusName: bus,
+          EventPattern: JSON.stringify(pattern),
+        }),
+      )
+      await plain.eventbridge.send(
+        new PutTargetsCommand({
+          Rule: name,
+          EventBusName: bus,
+          Targets: [{ Id: 'queue', Arn: queue.arn }],
+        }),
+      )
+      undo.push(async () => {
+        await plain.eventbridge.send(
+          new RemoveTargetsCommand({ Rule: name, EventBusName: bus, Ids: ['queue'] }),
+        )
+        await plain.eventbridge.send(new DeleteRuleCommand({ Name: name, EventBusName: bus }))
+      })
+      return name
     },
 
     async stream(name: string, shards = 1): Promise<{ name: string; arn: string }> {

@@ -76,6 +76,15 @@
       "Resource": "arn:aws:sns:*:123456789012:*"
     },
     {
+      "Sid": "EventBridgeSources",
+      "Effect": "Allow",
+      "Action": [
+        "events:PutEvents",
+        "events:DescribeEventBus"
+      ],
+      "Resource": "arn:aws:events:*:123456789012:event-bus/*"
+    },
+    {
       "Sid": "S3",
       "Effect": "Allow",
       "Action": [

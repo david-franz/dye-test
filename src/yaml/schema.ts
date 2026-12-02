@@ -77,6 +77,9 @@ const putStep = z
     contentType: z.string().optional(),
     metadata: strings.optional(),
     cleanup: bool.optional(),
+    source: z.string().min(1).optional(),
+    detailType: z.string().min(1).optional(),
+    resources: z.array(z.string().min(1)).optional(),
   })
   .strict()
 

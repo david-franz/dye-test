@@ -89,6 +89,9 @@ const PUT_OPTIONS = [
   'contentType',
   'metadata',
   'cleanup',
+  'source',
+  'detailType',
+  'resources',
 ]
 
 const CONTENT_TYPES: Record<string, string> = {

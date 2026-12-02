@@ -58,6 +58,41 @@ describe('dye validate', () => {
     expect(out.code).toBe(2)
   })
 
+  it('takes EventBridge puts with source and detailType, and only as a source', async () => {
+    const good = await dir.write(
+      'bus.dye.yaml',
+      [
+        'name: bus',
+        'steps:',
+        '  - put: eventbridge://orders-bus',
+        '    source: orders.service',
+        '    detailType: OrderPlaced',
+        '    body: { orderId: order-1 }',
+        '',
+      ].join('\n'),
+    )
+    const out = io()
+    await validate([good], out.io, {}, dir.path)
+    expect(out.out).toEqual(['1 scenario valid.'])
+
+    const bad = await dir.write(
+      'bad-bus.dye.yaml',
+      [
+        'name: bad bus',
+        'steps:',
+        '  - put: eventbridge://orders-bus',
+        '    subject: nope',
+        '  - reach: eventbridge://orders-bus',
+        '',
+      ].join('\n'),
+    )
+    const problems = io()
+    await validate([bad], problems.io, {}, dir.path)
+    expect(problems.code).toBe(2)
+    expect(problems.out.join('\n')).toContain('subject')
+    expect(problems.out.join('\n')).toContain('an EventBridge bus can only be a source for now')
+  })
+
   it("uses the config's scenarios globs, and checks flow names against its flows", async () => {
     await dir.write(
       'flows.ts',

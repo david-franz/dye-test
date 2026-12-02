@@ -114,6 +114,9 @@ const PUT_FIELDS: Record<string, readonly Scheme[]> = {
   contentType: ['s3'],
   metadata: ['s3'],
   cleanup: ['s3', 'dynamodb'],
+  source: ['eventbridge'],
+  detailType: ['eventbridge'],
+  resources: ['eventbridge'],
 }
 
 /** Reach and never fields that only some checkpoints take (spec §7.4, §7.5). */
@@ -582,6 +585,10 @@ function checkObserve(
       [...path, action],
       "an SQS queue can't be a checkpoint: reading it would take messages from the service that consumes it (spec §1.4, R3). Watch the next hop downstream instead",
     )
+    return
+  }
+  if (target.scheme === 'eventbridge') {
+    problem([...path, action], 'an EventBridge bus can only be a source for now')
     return
   }
   if ((target.scheme === 'sns' || target.scheme === 'kinesis') && step.correlate === undefined) {

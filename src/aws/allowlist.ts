@@ -1,6 +1,6 @@
 import { DyeGuardError } from '../core/errors'
 
-export type Service = 'sts' | 'kinesis' | 'sqs' | 'sns' | 's3' | 'dynamodb'
+export type Service = 'sts' | 'kinesis' | 'sqs' | 'sns' | 's3' | 'dynamodb' | 'eventbridge'
 
 /** Checks a command's input. Returns why the call would break a hard rule, or undefined. */
 export type InputRule = (input: Readonly<Record<string, unknown>>) => string | undefined
@@ -10,6 +10,11 @@ export type Allowlist = Readonly<Record<string, true | InputRule>>
 
 /** What every resource dye-test creates is named (R5). */
 export const PREFIX = 'dyetest-'
+
+/** The IAM action a client command needs: `events:PutEvents` for EventBridge's PutEvents. */
+export function iamAction(service: Service, command: string): string {
+  return `${service === 'eventbridge' ? 'events' : service}:${command}`
+}
 
 /**
  * What dye-test's own clients may send, per service (spec §1.4). Anything else throws before a
@@ -66,6 +71,8 @@ export const ALLOWLISTS: Readonly<Record<Service, Allowlist>> = {
   // bucket configuration (R4).
   s3: { PutObject: true, HeadObject: true, GetObject: true, DeleteObject: true, HeadBucket: true },
   dynamodb: { DescribeTable: true, PutItem: true, GetItem: true, DeleteItem: true },
+  // Sending events, and doctor's check that a bus exists (spec §13.3). Never bus configuration (R4).
+  eventbridge: { PutEvents: true, DescribeEventBus: true },
 }
 
 /**

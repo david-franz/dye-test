@@ -48,6 +48,9 @@ const FORBIDDEN: Record<string, RegExp> = {
     /^(CreateStream|DeleteStream|UpdateShardCount|UpdateStreamMode|MergeShards|SplitShard|.*StreamRetentionPeriod|.*StreamEncryption|RegisterStreamConsumer|DeregisterStreamConsumer|AddTagsToStream|RemoveTagsFromStream|PutResourcePolicy|DeleteResourcePolicy|EnableEnhancedMonitoring|DisableEnhancedMonitoring)$/,
   // Topic configuration (R4), creating and deleting topics (R5).
   sns: /^(CreateTopic|DeleteTopic|SetTopicAttributes|AddPermission|RemovePermission|PutDataProtectionPolicy|TagResource|UntagResource)$/,
+  // Bus configuration (R4), creating and deleting buses (R5). Rules are checked by name below.
+  eventbridge:
+    /^(CreateEventBus|DeleteEventBus|UpdateEventBus|PutPermission|RemovePermission|TagResource|UntagResource|EnableRule|DisableRule|CreateArchive|DeleteArchive|UpdateArchive|StartReplay|CreateEndpoint|DeleteEndpoint|UpdateEndpoint)$/,
   // Bucket configuration (R4), creating and deleting buckets (R5), bulk or broad deletes (R6).
   s3: /^(CreateBucket|DeleteBucket.*|PutBucket.*|DeleteObjects|RestoreObject|PutObjectAcl|PutObjectRetention|PutObjectLegalHold|PutObjectTagging)$/,
   // Table settings (R4), creating and deleting tables (R5), changing data dye-test didn't write (R6).
@@ -77,6 +80,13 @@ export function forbiddenReason(event: CommandEvent): string | undefined {
     return (endpoint.split(':').at(-1) ?? '').startsWith('dyetest-')
       ? undefined
       : 'R4: subscribes something other than a dye-test queue'
+  }
+  if (
+    service === 'eventbridge' &&
+    /^(PutRule|DeleteRule|PutTargets|RemoveTargets)$/.test(command)
+  ) {
+    const rule = String(input.Name ?? input.Rule ?? '')
+    return rule.startsWith('dyetest-') ? undefined : "R4: changes a rule dye-test didn't create"
   }
   const pattern = FORBIDDEN[service]
   return pattern?.test(command)

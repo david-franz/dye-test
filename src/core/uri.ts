@@ -1,7 +1,7 @@
 import { DyeConfigError } from './errors'
 
 /** The schemes YAML targets and `dye tail` accept (spec §8.2). */
-export const SCHEMES = ['kinesis', 'sqs', 'sns', 's3', 'dynamodb'] as const
+export const SCHEMES = ['kinesis', 'sqs', 'sns', 's3', 'dynamodb', 'eventbridge'] as const
 export type Scheme = (typeof SCHEMES)[number]
 
 export interface ParsedTarget {

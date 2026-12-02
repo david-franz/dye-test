@@ -114,6 +114,11 @@ export interface PutOptions {
   dedupId?: string
   /** SQS standard queues. */
   delay?: Duration
+  /** EventBridge: the event's `source` and `detail-type`, which the bus's rules match on. */
+  source?: string
+  detailType?: string
+  /** EventBridge: the event's `resources`, ARNs. */
+  resources?: string[]
   /** S3. Default: the bucket's `key`, if it has one. */
   key?: string
   contentType?: string

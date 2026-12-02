@@ -125,7 +125,7 @@ dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or
 | Import | Contents |
 | --- | --- |
 | `dye-test` | `defineConfig`, `defineFlow`, `defineFixture`, `dye`, types and errors. The core behind it is cloud-neutral; this entry wires in the AWS credential provider and account guard. |
-| `dye-test/aws` | Adapter factories: `kinesis`, `sns`, `sqs`, `s3`, `dynamodb`. |
+| `dye-test/aws` | Adapter factories: `kinesis`, `sns`, `sqs`, `s3`, `dynamodb`, `eventbridge`. |
 | `dye-test/vitest` | `yamlSuite()` (§7.11). Vitest is an optional peer dependency (3.2 or later), needed only for this import and `dye-test/vitest/setup`. |
 | `dye-test/vitest/setup` | Vitest `globalSetup` module (§7.11). |
 | `dye-test/jest/setup`, `dye-test/jest/teardown` | Jest `globalSetup` and `globalTeardown` modules. |
@@ -156,7 +156,7 @@ The **run context API is the shared layer**. YAML is interpreted into calls on i
 Keep the list short.
 
 - **AWS SDK v3:**
-  - clients: `client-kinesis`, `client-sqs`, `client-sns`, `client-s3`, `client-dynamodb` (with `lib-dynamodb`) and `client-sts`;
+  - clients: `client-kinesis`, `client-sqs`, `client-sns`, `client-s3`, `client-dynamodb` (with `lib-dynamodb`), `client-eventbridge` and `client-sts`;
   - `@aws-sdk/credential-providers`;
   - `@smithy/signature-v4`, for signed HTTP requests.
 - **Other libraries:**
@@ -323,6 +323,7 @@ Adapters accept a name or an ARN, and resolve names in the environment's region 
 | SQS | queue name or ARN | `GetQueueUrl`, with the owner account when given an ARN. |
 | S3 | bucket name (+ key) | Every request sends `ExpectedBucketOwner` = the environment's account. |
 | DynamoDB | table name or ARN | Used directly. |
+| EventBridge | bus name or ARN | Passed as `EventBusName`; `default` is the default bus. |
 
 The partition comes from the ARN returned by the caller-identity check. Names can be functions of `{ environment, vars }` in TypeScript, or contain `${vars.*}` in YAML.
 
@@ -485,6 +486,7 @@ interface PutOptions {
   attributes?: Record<string, string>; subject?: string                   // sns / sqs
   groupId?: string; dedupId?: string; delay?: Duration                    // FIFO / sqs
   key?: string; contentType?: string; metadata?: Record<string, string>   // s3
+  source?: string; detailType?: string; resources?: string[]              // eventbridge
   cleanup?: boolean                 // default true where the service supports it
   marker?: boolean
 }
@@ -558,6 +560,7 @@ Key and name functions receive `{ dye, dyes, vars, environment }`.
 | `sns.topic(name)` | `Publish` | `attributes`, `subject`, FIFO: `groupId`, `dedupId` | none | local |
 | `s3.bucket(name)` | `PutObject` | `key` (required, unless the bucket has one: `s3.bucket(name, { key })`), `contentType`, `metadata` | `DeleteObject` with the returned `VersionId` | local |
 | `dynamodb.table(name)` | `PutItem` (document client) | none | `DeleteItem` by the item's key (key schema from a cached `DescribeTable`) | local |
+| `eventbridge.bus(name)` | `PutEvents`, one entry | `source` and `detailType` (both required: the bus's rules match on them), `resources` | none (the application consumes events) | local |
 
 How payloads are encoded:
 
@@ -565,6 +568,7 @@ How payloads are encoded:
 - **SQS and SNS:** message bodies are text, so a `Uint8Array` payload is a `DyeConfigError`.
 - **S3:** the default content type follows the payload: `application/json`, `text/plain; charset=utf-8` or `application/octet-stream`.
 - **DynamoDB:** the payload is the item, an object; `undefined` attributes are dropped.
+- **EventBridge:** the payload is the event's `detail`, so it must be an object. `PutEvents` answers 200 even when an entry fails, so a failed entry is an error naming its `ErrorCode`.
 - **FIFO:** a queue or topic is treated as FIFO when its name ends in `.fifo`. `delay` on a FIFO queue is a `DyeConfigError`, because SQS doesn't allow per-message delays there.
 - **Options:** a put option that doesn't apply to the source (for example `delay` on SNS) is a `DyeConfigError` rather than being ignored.
 
@@ -581,6 +585,8 @@ Auto-cleanups run at teardown and are also written to the ledger (§11). `cleanu
 - the SQS/SNS message attribute `dye-test-run`;
 - S3 object metadata `dye-test-run`;
 - the HTTP header `x-dye-test-run`.
+
+EventBridge events carry no marker: there's nowhere to put one without changing `detail`.
 
 Nothing requires services to read the marker. It is left off when adding it would exceed the 10-message-attribute limit, and `marker: false` (config or per put) turns it off for consumers that reject unknown attributes.
 
@@ -781,7 +787,7 @@ Each step has exactly one action key. It can also have `id` (default `step<N>`; 
 
 | Action | Value | Fields | Result (for `${steps.<id>...}`) |
 | --- | --- | --- | --- |
-| `put` | target | `body`, `item` (DynamoDB), `file` (S3 body from a file), `partitionKey`, `explicitHashKey`, `readback` (Kinesis), `attributes`, `subject`, `groupId`, `dedupId`, `delay` (SQS), `contentType`, `metadata`, `cleanup` | `{ meta }` |
+| `put` | target | `body`, `item` (DynamoDB), `file` (S3 body from a file), `partitionKey`, `explicitHashKey`, `readback` (Kinesis), `attributes`, `subject`, `groupId`, `dedupId`, `delay` (SQS), `contentType`, `metadata`, `cleanup`, `source`, `detailType`, `resources` (EventBridge) | `{ meta }` |
 | `reach` | target | `correlate`, `equals` (default `${dye}`), `match`, `count`, `key` (DynamoDB, S3), `partitionKey` (Kinesis shard hint), `decode`, `filter` (SNS), `interval` and `timestampFrom` (lookups) | the observation; with `count` > 1, `{ items: [...] }` |
 | `never` | target | `correlate`, `equals`, `match`, `key`, `within` (required), `interval` (lookups) | none |
 | `eventually` | `METHOD url-or-path`, or a nested `call`, `aws` or `run` step | the nested step's fields, `expect` (required except for `run`), `interval` | the passing attempt's result |
@@ -797,6 +803,7 @@ Each step has exactly one action key. It can also have `id` (default `step<N>`; 
 - `sns://<topic>`
 - `s3://<bucket>/<key>`
 - `dynamodb://<table>`
+- `eventbridge://<bus>` (a source; checkpoints arrive later in M5)
 
 Each accepts a name or an ARN (§4.4). A value without `://` is a flow source or checkpoint name, and needs `flow:`. Targets of `reach` and `never`, and the fields that decide which tap they use (`correlate`, `filter`, `decode`), may only reference `vars`, `env`, `environment`, `run`, `dye` and `dyes`. That way every tap can be opened before the first fixture.
 
@@ -1237,6 +1244,7 @@ Scenarios are found, loaded and checked before anything touches AWS: before cred
 | SQS queue | `GetQueueUrl` (`GetQueueAttributes` stays limited to dye-test's own queues) |
 | S3 bucket | `HeadBucket` (needs `s3:ListBucket`) |
 | DynamoDB table | `DescribeTable` |
+| EventBridge bus | `DescribeEventBus` |
 | HTTP API | a request to `baseUrl`; any response counts as reachable |
 | LocalStack | `GET /_localstack/health` on the endpoint |
 
@@ -1426,7 +1434,7 @@ The services themselves don't change. What the environment needs:
 | | `sqs:ListQueues` | `*` |
 | SNS taps (subscriptions) | `sns:Subscribe`, `Unsubscribe`, `GetSubscriptionAttributes`, `ConfirmSubscription`, `ListSubscriptionsByTopic`, and `GetTopicAttributes` for `doctor` | the topics you observe |
 | Kinesis taps | `kinesis:DescribeStreamSummary`, `ListShards`, `GetShardIterator`, `GetRecords` | the streams you observe |
-| Sources | `kinesis:PutRecord`, `sqs:GetQueueUrl`, `sqs:SendMessage`, `sns:Publish`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
+| Sources | `kinesis:PutRecord`, `sqs:GetQueueUrl`, `sqs:SendMessage`, `sns:Publish`, `events:PutEvents`, `s3:PutObject`, `dynamodb:PutItem`, `dynamodb:DescribeTable` | the sources you inject into |
 | Auto-cleanup | `s3:DeleteObject`, `s3:DeleteObjectVersion`, `dynamodb:DeleteItem` | the same sources |
 | Lookups | `s3:GetObject` (also covers `HeadObject`), `s3:ListBucket` (so a missing object is a 404, not a 403; also covers `doctor`'s `HeadBucket`), `dynamodb:GetItem` | the checkpoints |
 | Signed HTTP | `execute-api:Invoke` | the APIs |
@@ -1581,6 +1589,7 @@ Each milestone ends with its exit check passing in CI.
    - `ListShards` with a `FROM_TIMESTAMP` filter and `AT_TIMESTAMP` iterators work.
    - `UpdateShardCount` reshards as AWS does: the parent closes, and its children name it as `ParentShardId`.
    **Found before M5:**
+   - EventBridge `PutEvents` on a custom bus works, and a rule delivers to an SQS target (M5 step 2).
    - LocalStack lets a queue be recreated straight after it's deleted; AWS refuses for 60 s (`QueueDeletedRecently`). Taps skip such names (§9.3), which only unit tests can check here.
 4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M6.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.

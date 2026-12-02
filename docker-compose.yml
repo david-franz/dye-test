@@ -7,7 +7,7 @@ services:
     ports:
       - "127.0.0.1:4566:4566"
     environment:
-      SERVICES: sts,sqs,sns,kinesis,s3,dynamodb
+      SERVICES: sts,sqs,sns,kinesis,s3,dynamodb,events,logs,lambda
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:4566/_localstack/health"]
       interval: 2s
