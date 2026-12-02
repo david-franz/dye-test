@@ -48,6 +48,8 @@ const config = {
   endpoint,
   credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
   forcePathStyle: true,
+  // As for dye-test's own clients: a handshake that never completes is retried, not waited on.
+  requestHandler: { connectionTimeout: 5_000 },
 }
 
 export const plain = {

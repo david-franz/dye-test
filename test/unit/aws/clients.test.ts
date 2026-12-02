@@ -7,7 +7,13 @@ import {
 } from '@aws-sdk/client-sqs'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ALLOWLISTS, checkCommand, ownQueue, ownSubscriptions } from '../../../src/aws/allowlist'
-import { clientFor, describeTarget, guardClient } from '../../../src/aws/clients'
+import {
+  CONNECT_TIMEOUT_MS,
+  clientConfig,
+  clientFor,
+  describeTarget,
+  guardClient,
+} from '../../../src/aws/clients'
 import { DyeGuardError } from '../../../src/core/errors'
 import { createLogger } from '../../../src/core/log'
 import { forbiddenReason, recordAwsCommands } from '../../helpers/aws-recorder'
@@ -183,6 +189,29 @@ describe('clientFor', () => {
       DyeGuardError,
     )
     expect(sent).toHaveLength(0)
+  })
+
+  it('gives up on a connection after 5 s, so a stuck handshake is retried, not waited on', async () => {
+    const awsConfig = {
+      region: 'us-east-1',
+      credentials: { accessKeyId: 'a', secretAccessKey: 'b' },
+    }
+    let given: Record<string, unknown> = {}
+    const sqs = clientFor({ awsConfig, account: '1', log }, 'sqs', (c) => {
+      given = c
+      return new SQSClient(c)
+    })
+    expect(given.requestHandler).toEqual({ connectionTimeout: CONNECT_TIMEOUT_MS })
+    expect(CONNECT_TIMEOUT_MS).toBe(5_000)
+    // The SDK builds its HTTP handler from those options.
+    const handler = sqs.config.requestHandler as unknown as {
+      configProvider: Promise<{ connectionTimeout?: number }>
+    }
+    expect((await handler.configProvider).connectionTimeout).toBe(5_000)
+    // A handler the session already has is kept, and the session's config isn't changed.
+    const custom = { handle: async () => ({ response: {} }) }
+    expect(clientConfig({ requestHandler: custom }).requestHandler).toBe(custom)
+    expect(awsConfig).not.toHaveProperty('requestHandler')
   })
 })
 

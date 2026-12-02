@@ -1,6 +1,6 @@
 import { STSClient } from '@aws-sdk/client-sts'
 import type { Connection, EnvironmentConnector } from '../core/ports'
-import { guardClient } from './clients'
+import { clientConfig, guardClient } from './clients'
 import { pickProfile, resolveCredentials } from './credentials'
 import { verifyIdentity } from './guard'
 import { createSigV4Signer } from './signer'
@@ -29,7 +29,7 @@ export const awsConnector: EnvironmentConnector = {
       }
     }
     options.log.debug(`connecting to ${environment.name} via ${credentials.via}`)
-    const sts = new STSClient(awsConfig)
+    const sts = new STSClient(clientConfig(awsConfig))
     guardClient(sts, 'sts') // R1: only GetCallerIdentity
     const identity = await verifyIdentity(environment, sts, credentials)
     return {

@@ -33,6 +33,23 @@ export const commandObservers = new Set<(event: CommandEvent) => void>()
 const cache = new WeakMap<object, Map<Service, SdkClient>>()
 
 /**
+ * How long dye-test's own clients wait for a connection before giving up on it (spec §17). The SDK
+ * retries a connection timeout on a new socket, so a handshake that never completes costs seconds
+ * instead of hanging the run. Long polls aren't affected: this only covers connecting.
+ */
+export const CONNECT_TIMEOUT_MS = 5_000
+
+/** Client config for dye-test's own SDK clients: the session's, plus the connection timeout. */
+export function clientConfig(
+  awsConfig: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  return {
+    ...awsConfig,
+    requestHandler: awsConfig.requestHandler ?? { connectionTimeout: CONNECT_TIMEOUT_MS },
+  }
+}
+
+/**
  * The session's client for `service`, created on first use. Adapters get every client here, never
  * with `new`, so every call goes through the allowlist (spec §1.4).
  */
@@ -48,7 +65,7 @@ export function clientFor<C extends SdkClient>(
   }
   const existing = clients.get(service)
   if (existing) return existing as C
-  const client = create({ ...ctx.awsConfig })
+  const client = create(clientConfig(ctx.awsConfig))
   guardClient(client, service, { account: ctx.account, log: ctx.log })
   clients.set(service, client)
   return client

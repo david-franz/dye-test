@@ -1,7 +1,6 @@
 // M3 step 4 against LocalStack: dye sweep removes stale taps and orphaned subscriptions and
 // replays dead runs' ledgers; dye tail prints what reaches a topic.
 
-import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { HeadObjectCommand } from '@aws-sdk/client-s3'
@@ -18,6 +17,7 @@ import { executeRun } from '../../src/core/run/run'
 import { type Session, SessionCache } from '../../src/core/session'
 import { type SweepDeps, sweep } from '../../src/core/sweep'
 import { createTapHost, tapHostContext } from '../../src/core/taps/session'
+import { spawnChild } from '../helpers/children'
 import { endpoint, localstackResources, plain, REGION } from '../helpers/localstack'
 import { configSource, makeTempDir, type TempDir } from '../helpers/temp'
 
@@ -186,7 +186,7 @@ describe('dye sweep', () => {
 
 describe('dye tail', () => {
   it('prints messages published to a topic as they arrive', async () => {
-    const child = spawn(
+    const child = spawnChild(
       process.execPath,
       [
         '--import',

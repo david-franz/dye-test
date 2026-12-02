@@ -1444,6 +1444,7 @@ Both platforms need the following:
 | Any `interval` that is set | fixed, no backoff |
 | Readiness check | every 5 s, for up to 10 min |
 | HTTP request timeout | 10 s |
+| AWS SDK connection timeout (dye-test's own clients; the SDK retries it) | 5 s |
 | SNS tap receive | 20 s long poll, 10 messages |
 | SNS tap queue | retention 300 s, visibility 30 s, SSE-SQS |
 | SNS tap warm-up (new subscription) | 10 s on real AWS (to be measured, §20); 1 s on emulators |

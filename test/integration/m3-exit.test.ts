@@ -7,7 +7,7 @@
 // The "application" runs in this process: it reads order-events through its own queue and
 // publishes a reservation to inventory-events for each order. dye-test never touches its code.
 
-import { type ChildProcess, spawn } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -20,6 +20,7 @@ import {
   ReceiveMessageCommand,
 } from '@aws-sdk/client-sqs'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { spawnChild } from '../helpers/children'
 import { endpoint, localstackResources, plain, REGION } from '../helpers/localstack'
 import { configSource, makeTempDir, type TempDir } from '../helpers/temp'
 
@@ -143,7 +144,10 @@ function child(
   args: string[],
   env: NodeJS.ProcessEnv,
 ): { process: ChildProcess; done: Promise<Finished> } {
-  const proc = spawn(process.execPath, ['--import', 'jiti/register', ...args], { cwd: ROOT, env })
+  const proc = spawnChild(process.execPath, ['--import', 'jiti/register', ...args], {
+    cwd: ROOT,
+    env,
+  })
   let stdout = ''
   let stderr = ''
   proc.stdout?.on('data', (chunk) => {
@@ -255,7 +259,7 @@ describe('M3 exit check', () => {
   for (const pool of ['forks', 'threads']) {
     it(`shares one tap between Vitest workers through the broker (${pool})`, async () => {
       const result = await new Promise<Finished>((resolve) => {
-        const proc = spawn(
+        const proc = spawnChild(
           process.execPath,
           [
             join(ROOT, 'node_modules/vitest/vitest.mjs'),
