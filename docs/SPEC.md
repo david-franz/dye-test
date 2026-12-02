@@ -1,8 +1,8 @@
 # dye-test specification
 
-> **Status:** draft · 2026-11-30 · nothing implemented yet.
+> **Status:** implemented through M5 (0.1.0 alpha) · updated 2026-12-02. Real-AWS proof is M6.
 > **Scope:** the first public release (0.1.0). Anything marked *later* is out of scope for it.
-> **Readers:** people implementing dye-test. [README.md](../README.md) is the user-facing overview.
+> **Readers:** people implementing dye-test. [README.md](../README.md) is the user-facing overview, and the [user guide](guide/README.md) explains how to use it.
 > **(verify)** marks something to confirm against AWS or tool behaviour during implementation.
 
 ## Contents
@@ -131,6 +131,7 @@ dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or
 | `dye-test/jest/setup`, `dye-test/jest/teardown` | Jest `globalSetup` and `globalTeardown` modules. |
 | `dye-test/schema/scenario.json` | The JSON Schema for YAML scenarios (§8.6). |
 | bins `dye` and `dye-test` | The CLI (§13). Both names run the same thing. |
+| `docs/guide/`, `docs/iam/`, `skills/dye-test/SKILL.md` | Shipped with the package: the user guide, the example IAM policies (§16.1), and a skill for coding agents working in a project that uses dye-test. |
 
 The CLI is called `dye` throughout this spec. One catch: the npm package named `dye` belongs to someone else. So `npx dye …` *before* dye-test is installed would fetch the wrong package. First-run instructions therefore use `npx dye-test init`. Once dye-test is installed locally, `npx dye` resolves to it.
 

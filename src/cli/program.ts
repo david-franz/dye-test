@@ -182,7 +182,7 @@ export function createProgram(deps: ProgramDeps = {}): Command {
 
   program
     .command('tail <target>')
-    .description('print messages from an SNS topic or Kinesis stream as they arrive')
+    .description('print messages from an SNS topic, Kinesis stream or log group as they arrive')
     .option('--match <json>', 'only messages matching this subset pattern')
     .option('--correlate <path>', 'only messages with a value at this path')
     .option('--equals <value>', 'with --correlate: only this value')
@@ -190,7 +190,7 @@ export function createProgram(deps: ProgramDeps = {}): Command {
     .option('--paths', 'print every leaf path with its value')
     .option('--count <n>', 'exit after n messages')
     .option('--format <format>', 'pretty or json', 'pretty')
-    .option('--since <duration>', 'Kinesis: start this far back')
+    .option('--since <duration>', 'Kinesis and log groups: start this far back')
     .option('--partition-key <key>', "Kinesis: read only this key's shard")
     .action(
       guarded(io, async (target: string, options: TailOptions, command: Command) => {

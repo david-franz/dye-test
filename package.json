@@ -67,7 +67,10 @@
   },
   "files": [
     "dist",
-    "schema"
+    "schema",
+    "docs/guide",
+    "docs/iam",
+    "skills"
   ],
   "scripts": {
     "build": "tsdown",

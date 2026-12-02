@@ -2,7 +2,7 @@
 
 End-to-end tests for event-driven systems on AWS. Put uniquely marked data in at one end, see where it comes out, and find out which hop broke or was slow, without changing your services.
 
-> **Status: design stage.** Nothing is published yet. This README describes the planned first release. The full design is in [docs/SPEC.md](docs/SPEC.md).
+> **Status: 0.1.0 alpha.** Install it with `npm install --save-dev dye-test@next`. Everything below runs against LocalStack in dye-test's own tests; real-AWS use is being proven now, so expect rough edges. The [user guide](docs/guide/README.md) explains how it all works.
 
 The name comes from the plumber's dye test: put coloured dye in one end of the pipes and see where it shows up.
 
@@ -27,8 +27,8 @@ dye-test does that pattern properly, once, so you don't have to rebuild it in ev
 
 ## What it does
 
-- **Injects** marked data into Kinesis, SQS, SNS, S3, DynamoDB or an HTTP API.
-- **Watches** for it downstream: on SNS topics, on Kinesis streams, in DynamoDB items, in S3 objects and in API responses.
+- **Sends** marked data into Kinesis, SQS, SNS, EventBridge, S3, DynamoDB or an HTTP API.
+- **Watches** for it downstream: on Kinesis streams, in DynamoDB items and S3 objects, in CloudWatch logs, on SNS topics, SQS queues and EventBridge buses, and in API responses.
 - **Asserts** on the end result, usually with an API call.
 - **Records a trace:** which checkpoints the data reached, when, and how long each hop took.
 - **Cleans up**, even when a test fails or the process crashes.
@@ -36,7 +36,7 @@ dye-test does that pattern properly, once, so you don't have to rebuild it in ev
 It's built on four principles:
 
 - **Zero changes to your services.** You don't deploy anything into your stack, change any code or change any configuration. dye-test only uses what your environment already exposes.
-- **Safe in shared environments.** Many people and CI jobs can run tests at once without interfering. dye-test refuses to run in an AWS account you haven't allowed, and never reads from your application's queues.
+- **Safe in shared environments.** Many people and CI jobs can run tests at once without interfering. dye-test refuses to run in an AWS account you haven't allowed, creates nothing unless you let it, and never reads from your application's queues.
 - **Tells you where it got stuck.** A failure says which checkpoints were reached, which one wasn't, and what it saw instead.
 - **YAML or TypeScript.** Use YAML for quick, throwaway checks. Use TypeScript for tests that live in your repo and run under Vitest or Jest.
 
@@ -175,13 +175,15 @@ const inventory = createClient<paths>({ baseUrl: run.vars.inventoryApi, fetch: r
 
 ## Supported services
 
-| | Inject | Observe | Cleaned up afterwards |
+| | Send | Watch | Cleaned up afterwards |
 | --- | --- | --- | --- |
 | **Kinesis** | `PutRecord` | reads the stream directly, rate-limited | nothing (records can't be deleted) |
-| **SNS** | `Publish` | temporary SQS queue subscribed to the topic | dye-test's own queue and subscription |
-| **SQS** | `SendMessage` | not supported (reading would take your service's messages) | nothing (your service consumes them) |
-| **S3** | `PutObject` | polls for the object | objects dye-test wrote |
-| **DynamoDB** | `PutItem` | polls for the item | items dye-test wrote |
+| **SNS** | `Publish` | through its subscribers' logs; or, where you allow it, a temporary queue of dye-test's own | dye-test's own queue and subscription, if any |
+| **SQS** | `SendMessage` | through the logs of the Lambdas that read it; never by reading the queue | nothing (your service consumes them) |
+| **EventBridge** | `PutEvents` | through the logs of its rules' targets | nothing |
+| **S3** | `PutObject` | looks the object up | objects dye-test wrote |
+| **DynamoDB** | `PutItem` | looks the item up | items dye-test wrote |
+| **CloudWatch Logs** | | reads a log group for the dye | nothing |
 | **HTTP** | any request | polls with `eventually` | through your fixture delete hooks |
 
 For anything else, an `aws:` step can call any AWS SDK command.
@@ -189,7 +191,8 @@ For anything else, an `aws:` step can call any AWS SDK command.
 Planned after the first release:
 
 - calling API operations by OpenAPI `operationId` from YAML (next release)
-- EventBridge
+- watching EventBridge buses directly, with a temporary rule
+- CloudWatch Logs Live Tail, instead of polling
 - dead-letter-queue checks
 - DynamoDB Streams
 - latency sampling across many runs
@@ -199,22 +202,24 @@ Planned after the first release:
 ## How it works
 
 - **Dyes.** Each run generates unique values and puts them in fields your pipeline already carries, such as `orderId`. You can choose the format (UUID, numeric and others) so the values pass your services' validation.
-- **Taps** are read-only observers that dye-test owns.
-  - **SNS:** a temporary SQS queue subscribed to the topic. Your own subscriptions aren't touched.
-  - **Kinesis:** dye-test reads the stream directly, at a capped rate so it doesn't starve your consumers.
-  - **Reuse:** taps are reused between runs on the same machine, so only the first run waits for a new subscription to go live.
+- **Nothing is created by default.** dye-test reads what it can and creates no infrastructure, unless an environment sets `createTaps: true`.
+- **Reading.** Kinesis streams and CloudWatch log groups are read directly, from just before the run started, within a fixed rate so your own consumers aren't starved.
+- **Watching through logs.** SNS topics, SQS queues and EventBridge buses can't be read without creating something (or, for a queue, without taking your service's messages). So dye-test finds who consumes them (Lambda subscribers, the Lambdas reading a queue, a bus's rule targets) and reads their logs, unwrapping each logged event back to the message that was published. The trace says when it does, and what that can't show.
+- **Taps, if you allow them.** With `createTaps`, dye-test watches an SNS topic directly with a temporary `dyetest-*` queue subscribed to it, which it reuses between runs on the same machine.
 - **Lookups.** DynamoDB items, S3 objects and API responses are polled.
 - **Fixtures.** Each run creates the entities it asserts on through your own API and deletes them afterwards. There's no shared seed data, so concurrent runs don't collide.
 - **Cleanup** runs in reverse order whether the test passed or failed. Everything is also written to a ledger, so `dye sweep` can finish the job after a crash.
-- **Timing** uses the timestamps AWS assigns where they exist: SNS publish time and Kinesis arrival time. Polled checkpoints are marked approximate.
+- **Timing** uses the timestamps AWS assigns where they exist: Kinesis arrival time, SNS publish time, log lines' timestamps. Polled checkpoints and checkpoints seen through logs are marked approximate.
 
-## Getting started (planned)
+[Watching your pipeline](docs/guide/05-watching.md) covers each of these in detail, including how the AWS services involved behave.
+
+## Getting started
 
 ```sh
-npm install --save-dev dye-test
+npm install --save-dev dye-test@next
 npx dye-test init         # set up config, an example scenario and .gitignore
 npx dye login dev         # runs `aws sso login` for the dev environment
-npx dye doctor            # checks credentials, account, resources and permissions
+npx dye doctor            # checks credentials, account, resources, routes and permissions
 npx dye run               # runs every *.dye.yaml scenario
 ```
 
@@ -228,7 +233,8 @@ import { defineConfig } from 'dye-test'
 
 export default defineConfig({
   environments: {
-    local: { region: 'us-east-1', localstack: true, vars: { stage: 'local', inventoryApi: 'http://localhost:3001' } },
+    local: { region: 'us-east-1', localstack: true, createTaps: true,
+             vars: { stage: 'local', inventoryApi: 'http://localhost:3001' } },
     dev:   { region: 'ap-southeast-2', accountId: '111111111111',
              vars: { stage: 'dev', inventoryApi: 'https://inventory.dev.example.internal' } },
   },
@@ -256,6 +262,8 @@ export default defineConfig({
 })
 ```
 
+[Getting started](docs/guide/02-getting-started.md) walks through a first scenario on LocalStack.
+
 ## Commands
 
 | Command | What it does |
@@ -265,9 +273,9 @@ export default defineConfig({
 | `dye env`, `dye env use <name>` | Shows or switches the current environment, account and role |
 | `dye run [paths]` | Runs YAML scenarios |
 | `dye validate [paths]` | Checks scenarios without calling AWS |
-| `dye doctor [paths]` | Checks an environment is ready: credentials, resources, permissions, APIs |
+| `dye doctor [paths]` | Checks an environment is ready: credentials, resources, how each checkpoint will be watched, permissions, APIs |
 | `dye sweep` | Removes stale taps and finishes cleanup left by crashed runs |
-| `dye tail <target>` | Prints messages from an SNS topic or Kinesis stream as they arrive |
+| `dye tail <target>` | Prints messages from an SNS topic, Kinesis stream or log group as they arrive |
 
 `dye tail` is the quickest way to see what's flowing through a pipeline, and to find the field your dye should go in.
 
@@ -288,24 +296,21 @@ dye-test runs on GitHub Actions and GitLab CI. `npx dye init --ci github` or `--
 - **Concurrency:** parallel pipelines don't interfere with each other.
 - **Crashed jobs:** a scheduled `dye sweep` job cleans up after jobs that crashed.
 
-## What your environment needs
+## Permissions
 
-Your services don't need any changes. The environment you test against needs:
+Your services don't need any changes. The role that runs tests needs up to three levels of permission, each an example policy in [`docs/iam/`](docs/iam/), and `dye doctor` says which ones a project needs:
 
-- **Permissions.** An IAM role or SSO permission set that can:
-  - create and delete `dyetest-*` queues
-  - subscribe to the topics you observe
-  - read the streams you observe
-  - write to the sources you inject into
+- **read** (`dye-test-read.json`): watching. Enough on its own for tests whose data goes in through your own API.
+- **write** (`dye-test-write.json`): sending test data, and deleting exactly what dye-test wrote.
+- **taps** (`dye-test-taps.json`): creating dye-test's own `dyetest-*` queues and subscriptions, only for environments with `createTaps`.
 
-  An example policy will ship in `docs/iam/`.
-- **Network access** from wherever tests run to the APIs you assert on, for example over a VPN or from CI runners inside the VPC.
+Tests also need network access from wherever they run to the APIs they call, for example over a VPN, or from CI runners inside the VPC. [Permissions and safety](docs/guide/06-permissions.md) has the details.
 
 ## What dye-test never does
 
 - read from, purge or reconfigure your queues
-- change topic policies, bucket notifications, stream settings or any other configuration
-- create anything that isn't named `dyetest-*` and tagged as its own
+- change topic policies, bucket notifications, stream settings, bus rules or any other configuration
+- create anything at all, unless the environment sets `createTaps`; and then only `dyetest-*` resources tagged as its own
 - delete data it didn't write, except through fixture delete hooks you provide
 - touch an AWS account that isn't on your allowlist
 
@@ -315,6 +320,10 @@ Set `localstack: true` on an environment. The endpoint defaults to `http://local
 
 LocalStack images from 2026.03 onwards need an auth token; 4.x tags still run without one. `init` can write a docker-compose file pinned to a 4.x tag. Timings on LocalStack don't reflect AWS, and the trace says so.
 
+## Platforms
+
+dye-test needs Node.js 22 or later, and runs on Linux, macOS and Windows. On Windows, LocalStack runs in Docker Desktop or inside WSL2, reached at `http://localhost:4566` either way.
+
 ## How it compares
 
 - **[AWS IATK](https://awslabs.github.io/aws-iatk)** is a Python framework (in public preview) with helpers for EventBridge and X-Ray traces.
@@ -322,10 +331,16 @@ LocalStack images from 2026.03 onwards need an auth token; 4.x tags still run wi
 - **[Tracetest](https://github.com/kubeshop/tracetest)** makes assertions on OpenTelemetry traces. It needs trace context to survive every hop, and a server.
 - **Hand-rolled tests** are what dye-test is meant to replace.
 
+## Documentation
+
+- The [user guide](docs/guide/README.md): concepts, YAML and TypeScript tests, how each AWS service is watched, permissions, CI, cleanup, reading results and troubleshooting.
+- The [specification](docs/SPEC.md): the full design, for people working on dye-test.
+- For coding agents: `node_modules/dye-test/skills/dye-test/SKILL.md`.
+
 ## Contributing
 
-Not open for contributions yet. The design is in [docs/SPEC.md](docs/SPEC.md).
+Not open for contributions yet. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to work on it.
 
 ## Licence
 
-MIT (planned).
+MIT

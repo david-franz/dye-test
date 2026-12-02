@@ -121,6 +121,16 @@ try {
     existsSync(join(project, 'node_modules', 'dye-test', 'schema', 'scenario.json')),
     'the scenario JSON Schema ships',
   )
+  for (const file of [
+    'docs/guide/README.md',
+    'docs/iam/dye-test-read.json',
+    'skills/dye-test/SKILL.md',
+  ]) {
+    check(
+      existsSync(join(project, 'node_modules', 'dye-test', ...file.split('/'))),
+      `${file} ships`,
+    )
+  }
 
   console.log('\ngetting started')
   // No ~/.aws here: init offers LocalStack only, as on a machine with no AWS profiles.
