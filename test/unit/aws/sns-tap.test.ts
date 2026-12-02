@@ -4,11 +4,14 @@ import {
   ListSubscriptionsByTopicCommand,
   SNSClient,
   SubscribeCommand,
+  UnsubscribeCommand,
 } from '@aws-sdk/client-sns'
 import {
   CreateQueueCommand,
   DeleteMessageBatchCommand,
+  DeleteQueueCommand,
   GetQueueUrlCommand,
+  ListQueuesCommand,
   ListQueueTagsCommand,
   ReceiveMessageCommand,
   SQSClient,
@@ -21,7 +24,12 @@ import { dyePrefixPolicy, snsTapAdapter, TAGS, toObservation } from '../../../sr
 import type { Resolved } from '../../../src/core/adapters'
 import { DyeConfigError, DyeTapError } from '../../../src/core/errors'
 import { hash8 } from '../../../src/core/taps/paths'
-import type { TapHandle, TapHostContext, TapObservation } from '../../../src/core/taps/types'
+import type {
+  SlotLease,
+  TapHandle,
+  TapHostContext,
+  TapObservation,
+} from '../../../src/core/taps/types'
 import { FakeClock } from '../../helpers/fake-clock'
 import { hostContext } from '../../helpers/fake-tap'
 
@@ -207,6 +215,111 @@ describe('SNS tap: a reused queue', () => {
     expect(error).toBeInstanceOf(DyeTapError)
     expect(error.message).toContain("isn't tagged dye-test:managed=true")
     expect(released).toEqual([0])
+  })
+})
+
+describe('SNS tap: a queue name deleted under a minute ago', () => {
+  // A topic of its own: this process remembers deleted names, across tests in this file.
+  const OTHER = 'arn:aws:sns:us-east-1:111111111111:stock-events'
+  const other: Resolved = { ...topic(), name: 'stock-events', target: OTHER, arn: OTHER }
+  const slot = (n: number) => `dyetest-tester-abc123-${hash8(`${OTHER}|none`)}-${n}`
+
+  /** A context whose claims take the first slot not held, like lock files do. */
+  function slots(clock = new FakeClock()) {
+    const held = new Set<number>()
+    const released: number[] = []
+    const ctx: TapHostContext = {
+      ...hostContext(clock),
+      since: () => clock.now() - 5_000,
+      claim: async (): Promise<SlotLease> => {
+        let n = 0
+        while (held.has(n)) n++
+        held.add(n)
+        return {
+          slot: n,
+          release: async () => {
+            held.delete(n)
+            released.push(n)
+          },
+        }
+      },
+    }
+    return { ctx, clock, released }
+  }
+
+  it('moves to the next slot when SQS refuses a recently deleted name, until a minute passes', async () => {
+    const { ctx, clock, released } = slots()
+    newQueue()
+    let refused = false
+    sqs.on(CreateQueueCommand).callsFake(async (input) => {
+      if (input.QueueName === slot(0) && !refused) {
+        refused = true
+        throw Object.assign(new Error('wait 60 seconds'), { name: 'QueueDeletedRecently' })
+      }
+      return { QueueUrl: URL(input.QueueName) }
+    })
+    receives()
+    await openTap(ctx, other)
+    expect(sqs.commandCalls(CreateQueueCommand).map((c) => c.args[0].input.QueueName)).toEqual([
+      slot(0),
+      slot(1),
+    ])
+    expect(released).toEqual([0])
+
+    // Within the minute, slot 0 is skipped without asking SQS again.
+    await openTap(ctx, other)
+    expect(sqs.commandCalls(CreateQueueCommand).at(-1)?.args[0].input.QueueName).toBe(slot(2))
+    expect(released).toEqual([0, 0])
+
+    await clock.advance(60_000)
+    await openTap(ctx, other)
+    expect(sqs.commandCalls(CreateQueueCommand).at(-1)?.args[0].input.QueueName).toBe(slot(0))
+  })
+
+  it("skips a queue this process's sweep just deleted, without asking SQS for it", async () => {
+    const { ctx, clock } = slots(new FakeClock(Date.UTC(2026, 11, 2)))
+    sqs.on(ListQueuesCommand).resolves({ QueueUrls: [URL(slot(0))] })
+    sqs.on(ListQueueTagsCommand).resolves({
+      Tags: {
+        [TAGS.managed]: 'true',
+        [TAGS.owner]: 'tester',
+        [TAGS.heartbeat]: new Date(clock.now() - 3 * 3_600_000).toISOString(),
+        [TAGS.topic]: OTHER,
+      },
+    })
+    sns.on(ListSubscriptionsByTopicCommand).resolves({ Subscriptions: [] })
+    sqs.on(DeleteQueueCommand).resolves({})
+    sns.on(UnsubscribeCommand).resolves({})
+    const swept = await snsTapAdapter.sweep?.(ctx, {
+      owner: 'tester',
+      allOwners: false,
+      olderThanMs: 2 * 3_600_000,
+      dryRun: false,
+      targets: [],
+      held: () => false,
+    })
+    expect(swept?.map((a) => [a.name, a.status])).toEqual([[slot(0), 'removed']])
+
+    sqs.reset()
+    sns.reset()
+    newQueue()
+    receives()
+    await openTap(ctx, other)
+    const asked = sqs.commandCalls(GetQueueUrlCommand).map((c) => c.args[0].input.QueueName)
+    expect(asked).toEqual([slot(1)])
+    expect(sqs.commandCalls(CreateQueueCommand)[0]?.args[0].input.QueueName).toBe(slot(1))
+  })
+
+  it('gives up with a clear error when every slot it tries was just deleted', async () => {
+    const { ctx, released } = slots(new FakeClock(Date.UTC(2026, 11, 3)))
+    newQueue()
+    sqs
+      .on(CreateQueueCommand)
+      .rejects(Object.assign(new Error('wait 60 seconds'), { name: 'QueueDeletedRecently' }))
+    const error = (await openTap(ctx, other).catch((e: unknown) => e)) as Error
+    expect(error).toBeInstanceOf(DyeTapError)
+    expect(error.message).toContain("SQS won't reuse a name that soon")
+    expect(released).toHaveLength(9)
   })
 })
 

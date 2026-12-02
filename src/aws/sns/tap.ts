@@ -64,6 +64,29 @@ const PAUSE_GRACE_MS = 2_000
 const CONFIRM_WITHIN_MS = 60_000
 const MAX_BACKOFF_MS = 30_000
 
+/**
+ * SQS refuses to create a queue with a name deleted in the last 60 s (`QueueDeletedRecently`), and
+ * may still answer for the deleted queue meanwhile. So a tap moves to its next slot rather than
+ * reuse a name that was just deleted (spec §9.3). LocalStack doesn't enforce this; AWS does.
+ */
+const NAME_REUSE_MS = 60_000
+/** How many just-deleted slots a tap skips before giving up. */
+const MAX_SKIPPED_SLOTS = 8
+/** Queue names this process deleted (sweep), and when. */
+const deletedQueues = new Map<string, number>()
+
+function deletedRecently(name: string, now: number): boolean {
+  const at = deletedQueues.get(name)
+  if (at === undefined) return false
+  if (now - at < NAME_REUSE_MS) return true
+  deletedQueues.delete(name)
+  return false
+}
+
+function isDeletedRecently(error: unknown): boolean {
+  return /QueueDeletedRecently/.test((error as { name?: string })?.name ?? '')
+}
+
 function snsClient(ctx: Pick<TapHostContext, 'awsConfig' | 'account' | 'log'>): SNSClient {
   return clientFor(ctx, 'sns', (config) => new SNSClient(config))
 }
@@ -669,6 +692,7 @@ async function sweepTaps(ctx: TapHostContext, filter: SweepFilter): Promise<Swee
         await snsClient(ctx).send(new UnsubscribeCommand({ SubscriptionArn: subscription }))
       }
       await sqsClient(ctx).send(new DeleteQueueCommand({ QueueUrl: url }))
+      deletedQueues.set(name, ctx.clock.now())
       actions.push({ kind: 'tap', name, reason, status: 'removed' })
     } catch (error) {
       actions.push({ kind: 'tap', name, reason, status: 'failed', error: errorSummary(error) })
@@ -745,6 +769,47 @@ async function sweepOrphans(
   return actions
 }
 
+/**
+ * Claims the first slot whose queue can be used, found or created. A slot whose queue name was
+ * deleted in the last minute (by this process's sweep, or as SQS reports) is held while the next
+ * slot is tried, then released.
+ */
+async function claimQueue(
+  ctx: TapHostContext,
+  base: string,
+  topicArn: string,
+  fifo: boolean,
+): Promise<{ lease: SlotLease; queue: Queue }> {
+  const skipped: SlotLease[] = []
+  try {
+    for (;;) {
+      const lease = await ctx.claim(base)
+      const name = `${base}-${lease.slot}${fifo ? '.fifo' : ''}`
+      try {
+        if (!deletedRecently(name, ctx.clock.now())) {
+          return { lease, queue: await ensureQueue(ctx, name, topicArn, fifo) }
+        }
+      } catch (error) {
+        if (!isDeletedRecently(error)) {
+          await lease.release()
+          throw error
+        }
+        deletedQueues.set(name, ctx.clock.now())
+      }
+      skipped.push(lease)
+      if (skipped.length > MAX_SKIPPED_SLOTS) {
+        throw new DyeTapError(
+          `The tap queues for ${topicArn} (${base}-*) were all deleted in the last minute, and SQS won't reuse a name that soon.`,
+          { hint: 'Wait a minute and try again.' },
+        )
+      }
+      ctx.log.debug(`tap queue ${name} was deleted under a minute ago; trying the next slot`)
+    }
+  } finally {
+    for (const lease of skipped) await lease.release()
+  }
+}
+
 /** An SNS topic observed through a dye-test queue subscribed to it (spec §9.3). */
 export const snsTapAdapter: TapAdapter = {
   service: 'sns',
@@ -757,10 +822,9 @@ export const snsTapAdapter: TapAdapter = {
     const topicArn = target.arn ?? target.target
     const policy = options.filter === 'dye-prefix' ? dyePrefixPolicy(options.correlate) : undefined
     const base = `dyetest-${ctx.owner}-${ctx.hostTag}-${hash8(identityOf(target, options))}`
-    const lease = await ctx.claim(base)
+    const { lease, queue } = await claimQueue(ctx, base, topicArn, target.fifo)
+    const { name } = queue
     try {
-      const name = `${base}-${lease.slot}${target.fifo ? '.fifo' : ''}`
-      const queue = await ensureQueue(ctx, name, topicArn, target.fifo)
       const subscription = await ensureSubscription(ctx, queue, topicArn, policy)
       const tap = new SnsTap({
         ctx,

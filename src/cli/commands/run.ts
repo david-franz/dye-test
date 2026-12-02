@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import type { LoadedConfig } from '../../core/config/load'
 import { dyeDir } from '../../core/config/local'
 import { DyeConfigError } from '../../core/errors'
 import { ensureReady, formatReadyResult } from '../../core/ready'
@@ -9,7 +10,7 @@ import { formatBanner, type Session, type SessionCache } from '../../core/sessio
 import { autoSweep, type SweepDeps } from '../../core/sweep'
 import { formatDuration } from '../../core/time/duration'
 import { colorEnabled, formatRun } from '../../core/trace/format'
-import { runScenario, type ScenarioResult, sessionFlows } from '../../yaml/interpret'
+import { configFlows, runScenario, type ScenarioResult } from '../../yaml/interpret'
 import {
   displayPath,
   formatProblems,
@@ -144,14 +145,16 @@ export async function runCommand(
   const env = deps.env ?? process.env
   const now = deps.clock ?? Date.now
   const settings = parseRunOptions(options, env)
-  const session = await sessions.get({ ...sessionRequest(globals), processEnv: env })
-  io.out(formatBanner(session))
-  if (!options.skipReady) {
-    for (const result of await ensureReady(session, { env })) io.out(formatReadyResult(result))
-  }
-  await autoSweep(session, deps.sweep)
+  const request = { ...sessionRequest(globals), processEnv: env }
 
-  const scenarios = await loadAll(session, paths, deps.cwd ?? process.cwd(), io)
+  // Scenarios are checked before anything touches AWS: that needs no credentials, so a typo fails
+  // at once, not after sign-in, the readiness gate (up to 10 minutes) and the automatic sweep.
+  const scenarios = await loadAll(
+    await sessions.config(request),
+    paths,
+    deps.cwd ?? process.cwd(),
+    io,
+  )
   if (!scenarios) return
   const selected = selectScenarios(scenarios, settings)
   if (selected.length === 0) {
@@ -163,6 +166,13 @@ export async function runCommand(
     io.setExitCode(2)
     return
   }
+
+  const session = await sessions.get(request)
+  io.out(formatBanner(session))
+  if (!options.skipReady) {
+    for (const result of await ensureReady(session, { env })) io.out(formatReadyResult(result))
+  }
+  await autoSweep(session, deps.sweep)
 
   const out = resolve(
     deps.cwd ?? process.cwd(),
@@ -217,16 +227,19 @@ export async function runCommand(
   else if (counts.failed > 0) io.setExitCode(1)
 }
 
-/** Loads and checks every scenario before any runs. Problems end the command with exit 2. */
+/**
+ * Loads and checks every scenario before any runs, without connecting. Problems end the command
+ * with exit 2.
+ */
 async function loadAll(
-  session: Session,
+  loaded: LoadedConfig,
   paths: readonly string[],
   cwd: string,
   io: CliIo,
 ): Promise<LoadedScenario[] | undefined> {
   const files = await findScenarioFiles(paths, {
-    cwd: paths.length > 0 ? cwd : session.loaded.root,
-    patterns: session.loaded.config.scenarios,
+    cwd: paths.length > 0 ? cwd : loaded.root,
+    patterns: loaded.config.scenarios,
   })
   if (paths.length > 0 && files.length === 0) {
     io.err(`dye: no scenarios match ${paths.join(' ')}`)
@@ -236,13 +249,13 @@ async function loadAll(
   const problems: Problem[] = []
   const scenarios: LoadedScenario[] = []
   for (const file of files) {
-    const loaded = await loadScenarioFile(file)
-    problems.push(...loaded.problems)
-    if (loaded.scenario) {
-      if (loaded.scenario.flow) {
-        problems.push(...checkFlowNames(loaded.scenario, await sessionFlows(session)))
+    const scenario = await loadScenarioFile(file)
+    problems.push(...scenario.problems)
+    if (scenario.scenario) {
+      if (scenario.scenario.flow) {
+        problems.push(...checkFlowNames(scenario.scenario, await configFlows(loaded)))
       }
-      scenarios.push(loaded.scenario)
+      scenarios.push(scenario.scenario)
     }
   }
   if (problems.length > 0) {

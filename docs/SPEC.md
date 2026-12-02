@@ -1009,6 +1009,7 @@ The CLI always uses one in-process tap host for all of its scenarios.
   - The file is created atomically (written aside, then hard-linked into place) and holds the process id; it is stale if that process is dead.
   - A stale lock is taken over through a short-lived `.takeover` guard file, so two claimers can't both break it and both hold the slot.
   - Slot 0 is tried first, then 1, 2 and so on, so two processes on one host never share a queue.
+  - A slot whose queue name was deleted in the last 60 s is skipped for the next one: SQS refuses to create a queue with a recently deleted name (`QueueDeletedRecently`), and may still answer for the deleted queue meanwhile. That happens when the automatic sweep (§11.3) removes an idle tap just before the same run taps its topic again. A name is skipped when this process's sweep deleted it, or when SQS refuses it.
   - A normal exit removes the process's lock files.
 - **On claim:** check that the queue still exists and is tagged as dye-test's (`GetQueueUrl`, `ListQueueTags`), and that the topic still lists its subscription (`ListSubscriptionsByTopic`). Recreate whatever is missing. A queue named `dyetest-*` without the managed tag is refused. Discard messages whose SNS `Timestamp` is more than the 5 s lead older than the claim.
 - **While held:**
@@ -1217,6 +1218,8 @@ Interactive; `--yes` accepts every default. It never overwrites an existing file
 ```
 
 Output is plain (no colours or spinners) when stdout isn't a terminal or `CI` is set.
+
+Scenarios are found, loaded and checked before anything touches AWS: before credentials, the guard, the readiness gate and the automatic sweep. So an invalid scenario, or a filter that matches none, exits 2 at once and needs no sign-in.
 
 ### 13.3 `doctor`
 
@@ -1571,6 +1574,8 @@ Each milestone ends with its exit check passing in CI.
    - An aborted long poll can still take the next message, which then stays invisible for the visibility timeout. Taps ask for 5 s per receive.
    - `ListShards` with a `FROM_TIMESTAMP` filter and `AT_TIMESTAMP` iterators work.
    - `UpdateShardCount` reshards as AWS does: the parent closes, and its children name it as `ParentShardId`.
+   **Found before M5:**
+   - LocalStack lets a queue be recreated straight after it's deleted; AWS refuses for 60 s (`QueueDeletedRecently`). Taps skip such names (§9.3), which only unit tests can check here.
 4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M5.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.

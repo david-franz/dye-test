@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { parseRunOptions, parseVars, pool, selectScenarios } from '../../../src/cli/commands/run'
+import {
+  parseRunOptions,
+  parseVars,
+  pool,
+  runCommand,
+  selectScenarios,
+} from '../../../src/cli/commands/run'
+import { clearConfigCache } from '../../../src/core/config/load'
+import { SessionCache } from '../../../src/core/session'
 import type { LoadedScenario } from '../../../src/yaml/load'
+import { fakeConnector } from '../../helpers/fake-connector'
+import { BASIC_CONFIG, configSource, makeTempDir } from '../../helpers/temp'
 
 const scenario = (name: string, tags: string[] = []): LoadedScenario => ({
   file: `${name}.dye.yaml`,
@@ -108,5 +118,59 @@ describe('dye run options', () => {
       () => failed,
     )
     expect(started).toEqual([1, 2])
+  })
+})
+
+describe('dye run before connecting', () => {
+  /** Runs `dye run` in a temp project with a fake connector; returns what it printed. */
+  async function dyeRun(files: Record<string, string>, options: { grep?: string } = {}) {
+    clearConfigCache()
+    const dir = await makeTempDir()
+    try {
+      const config = await dir.write('dye.config.ts', configSource(BASIC_CONFIG))
+      for (const [name, content] of Object.entries(files)) await dir.write(name, content)
+      const connector = fakeConnector()
+      const out: string[] = []
+      const err: string[] = []
+      let code = 0
+      await runCommand(
+        [],
+        options,
+        new SessionCache(connector),
+        { out: (t) => out.push(t), err: (t) => err.push(t), setExitCode: (c) => (code = c) },
+        { config },
+        {
+          sweep: { tapAdapters: [], replayer: () => async () => {} },
+          signal: new AbortController().signal,
+          env: {},
+          cwd: dir.path,
+        },
+      )
+      return { out, err: err.join('\n'), code, connected: connector.connect.mock.calls.length }
+    } finally {
+      await dir.remove()
+    }
+  }
+
+  it('reports an invalid scenario with exit 2, without signing in or calling AWS', async () => {
+    const result = await dyeRun({
+      'good.dye.yaml': 'name: good\nsteps:\n  - sleep: 1s\n',
+      'bad.dye.yaml': 'name: bad\nsteps:\n  - sleep: soon\n',
+    })
+    expect(result.code).toBe(2)
+    expect(result.err).toContain("some scenarios aren't valid, so none were run")
+    expect(result.err).toMatch(/bad\.dye\.yaml:3:12: steps\[0\]\.sleep/)
+    expect(result.connected).toBe(0)
+    expect(result.out).toEqual([])
+  })
+
+  it('exits 2 without connecting when no scenario matches the filters', async () => {
+    const result = await dyeRun(
+      { 'good.dye.yaml': 'name: good\nsteps:\n  - sleep: 1s\n' },
+      { grep: 'nothing like this' },
+    )
+    expect(result.code).toBe(2)
+    expect(result.err).toBe('dye: none of the 1 scenarios match the filters.')
+    expect(result.connected).toBe(0)
   })
 })

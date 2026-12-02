@@ -4,6 +4,7 @@ import type { CheckpointRef } from '../core/adapters'
 import type { Fixture, FixtureContext, Json } from '../core/cleanup/fixture'
 import { loadFixtureRegistry } from '../core/cleanup/fixture-registry'
 import { type HttpCleanup, runHttpCleanup } from '../core/cleanup/http'
+import type { LoadedConfig } from '../core/config/load'
 import { DyeAssertionError, DyeConfigError, prefixMessage } from '../core/errors'
 import type { Flow } from '../core/flow'
 import { loadFlowRegistry } from '../core/flow-registry'
@@ -260,29 +261,36 @@ export interface ScenarioResult {
   value?: ScenarioValue
 }
 
+// Keyed by config, not session: the config is loaded once per process, so flows checked before
+// connecting (dye run validates first) are the ones the session's runs use.
 const registries = new WeakMap<
-  Session,
+  LoadedConfig,
   { flows?: Promise<Map<string, Flow>>; fixtures?: Promise<Map<string, Fixture>> }
 >()
 
-function cached(session: Session) {
-  let entry = registries.get(session)
+function cached(loaded: LoadedConfig) {
+  let entry = registries.get(loaded)
   if (!entry) {
     entry = {}
-    registries.set(session, entry)
+    registries.set(loaded, entry)
   }
   return entry
 }
 
-/** The session's flows, loaded once from the config's `flows` globs. */
-export function sessionFlows(session: Session): Promise<Map<string, Flow>> {
-  const entry = cached(session)
-  entry.flows ??= loadFlowRegistry(session.loaded.config.flows ?? [], session.loaded.root)
+/** The config's flows, loaded once from its `flows` globs. Needs no connection. */
+export function configFlows(loaded: LoadedConfig): Promise<Map<string, Flow>> {
+  const entry = cached(loaded)
+  entry.flows ??= loadFlowRegistry(loaded.config.flows ?? [], loaded.root)
   return entry.flows
 }
 
+/** The session's flows: its config's. */
+export function sessionFlows(session: Session): Promise<Map<string, Flow>> {
+  return configFlows(session.loaded)
+}
+
 function sessionFixtures(session: Session): Promise<Map<string, Fixture>> {
-  const entry = cached(session)
+  const entry = cached(session.loaded)
   entry.fixtures ??= loadFixtureRegistry(session.loaded.config.fixtures ?? [], session.loaded.root)
   return entry.fixtures
 }

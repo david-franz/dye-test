@@ -46,11 +46,7 @@ export class SessionCache {
    */
   async get(request: SessionRequest = {}): Promise<Session> {
     const processEnv = request.processEnv ?? process.env
-    const loaded = await loadConfig({
-      ...(request.cwd ? { cwd: request.cwd } : {}),
-      ...(request.configFile ? { file: request.configFile } : {}),
-      env: processEnv,
-    })
+    const loaded = await this.config(request)
     const state = await readLocalState(loaded.root)
     const selection = selectEnvironment(loaded.config, {
       ...(request.env ? { explicit: request.env } : {}),
@@ -64,6 +60,18 @@ export class SessionCache {
       this.#sessions.set(key, session)
     }
     return session
+  }
+
+  /**
+   * The config a session for this request uses, without connecting: for work that needs no AWS,
+   * such as checking scenarios before signing in. It's the same object `get` puts in the session.
+   */
+  config(request: SessionRequest = {}): Promise<LoadedConfig> {
+    return loadConfig({
+      ...(request.cwd ? { cwd: request.cwd } : {}),
+      ...(request.configFile ? { file: request.configFile } : {}),
+      env: request.processEnv ?? process.env,
+    })
   }
 
   clear(): void {
