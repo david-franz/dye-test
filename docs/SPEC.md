@@ -1024,7 +1024,7 @@ The CLI always uses one in-process tap host for all of its scenarios.
 **Readiness.**
 
 - A reused tap is ready immediately.
-- A new subscription is ready `taps.warmup` after it is created. The default is 10 s on real AWS, to be measured in M5, and 1 s on emulators, which deliver at once. There is no safe way to check delivery directly: publishing a test message to an application topic would reach the application's own subscribers.
+- A new subscription is ready `taps.warmup` after it is created. The default is 10 s on real AWS, to be measured in M6, and 1 s on emulators, which deliver at once. There is no safe way to check delivery directly: publishing a test message to an application topic would reach the application's own subscribers.
 
 **Decoding.** SNS messages are text, so `decode` applies to the message's UTF-8 bytes, except `gzip-json`, which reads the message as base64 first. A message that can't be decoded as asked keeps its text as `body`, with the reason in `meta.decode`.
 
@@ -1526,9 +1526,10 @@ Each milestone ends with its exit check passing in CI.
 | **M0** Scaffold | Package layout, tsdown, Vitest, Biome, Changesets, GitHub Actions, LocalStack docker-compose (pinned 4.x), LICENSE, CONTRIBUTING | CI green on a trivial test |
 | **M1** Core + HTTP | Config, `.dye/` and layering; environment selection; credentials with profile detection; account guard; readiness gate; `login` and `env`; run context; ids and dyes; durations, paths, matchers; `eventually` (fixed and backoff intervals); cleanup registry; fixtures and local ledger; trace and console output; error formatting; HTTP client with SigV4; `run.fetch`; `dye.run()` | A TypeScript test creates a fixture over HTTP, `eventually`-asserts, cleans up and prints a trace, against a local HTTP stub. It also does the same through an openapi-fetch client using `run.fetch` |
 | **M2** AWS sources + lookups | Resource resolution and ARN guard; command allowlist middleware; Kinesis, SQS, SNS, S3 and DynamoDB puts (S3 and DynamoDB auto-cleanup; ledger descriptors); Kinesis readback; DynamoDB and S3 lookups; `run.aws.config` | LocalStack integration tests for every adapter |
-| **M3** Taps | Tap host; SNS tap (create, lease, lock, heartbeat, warm-up, confirm, FIFO, prefix filter); Kinesis tap (shard selection, read budget, backoff, resharding); ring buffer and near misses; `never`; sweep of taps and ledger (`dye sweep`); `dye tail`; broker with Vitest and Jest setups | Two concurrent processes on one topic both pass on LocalStack; a killed run is cleaned up by sweep; `tail` shows live messages; Vitest workers share one tap through the broker. (Measuring warm-up on real AWS moved to M5.) |
+| **M3** Taps | Tap host; SNS tap (create, lease, lock, heartbeat, warm-up, confirm, FIFO, prefix filter); Kinesis tap (shard selection, read budget, backoff, resharding); ring buffer and near misses; `never`; sweep of taps and ledger (`dye sweep`); `dye tail`; broker with Vitest and Jest setups | Two concurrent processes on one topic both pass on LocalStack; a killed run is cleaned up by sweep; `tail` shows live messages; Vitest workers share one tap through the broker. (Measuring warm-up on real AWS moved to M6.) |
 | **M4** YAML + CLI | Schema (zod → JSON Schema); loader with line/column errors; interpolation; every step type, including `aws`, `run` and nested `eventually`; reserved OpenAPI syntax rejected with a clear message; flows from YAML; `run`, `validate`, `doctor`, `init` (with CI and LocalStack templates); the example IAM policy file; JSON and JUnit reporters; `yamlSuite`; S3 ledger | The README's YAML example runs against LocalStack through the CLI, on GitHub Actions (GitLab CI is checked by the user) |
-| **M5** Prove + release | Reference stack; real-AWS e2e suite, including measuring SNS warm-up; dogfood on a real pipeline; the IAM policy checked on real AWS; docs; publish 0.1.0 | Reference flow passes on real AWS in TypeScript and YAML |
+| **M5** Observe without creating, EventBridge, alpha | `createTaps` off by default (R9); CloudWatch Logs checkpoints; taps falling back to logs found by read-only discovery; EventBridge sources and rule taps; three permission levels; README, user guide and `SKILL.md`; `0.1.0-alpha.0` ready to publish ([plan](plans/m5.md)) | The packed package installs and passes the smoke test; on LocalStack, an SNS checkpoint with `createTaps` off is seen through its consumer's logs, and EventBridge puts and taps work |
+| **M6** Prove + release | Feedback from alphas used on a real pipeline; reference stack; real-AWS e2e suite, including measuring SNS warm-up and comparing Live Tail with `FilterLogEvents`; the IAM levels checked on real AWS; publish 0.1.0 | Reference flow passes on real AWS in TypeScript and YAML |
 
 **0.2:** OpenAPI operation calls in YAML (§8.2), with optional response checking against the schema.
 
@@ -1559,10 +1560,10 @@ Each milestone ends with its exit check passing in CI.
 
 ## 20. Open questions
 
-1. **SNS warm-up:** how long until a new SQS subscription reliably receives messages? Measure on real AWS in M5 (moved from M3, which had no sandbox account), then set `taps.warmup`.
+1. **SNS warm-up:** how long until a new SQS subscription reliably receives messages? Measure on real AWS in M6 (moved from M3, which had no sandbox account), then set `taps.warmup`.
 2. ~~**Broker address:** does `DYE_TEST_BROKER`, set in global setup, reach Vitest (threads and forks pools) and Jest workers? If not, use Vitest `provide` plus a Jest-specific mechanism.~~ **Answered in M3:** yes for Vitest's forks and threads pools, checked by a nested Vitest run in the exit test, and for Jest 30, checked by hand against the built CommonJS package.
 3. **LocalStack 4.x fidelity:** message-body filter policies, FIFO topic subscriptions, `ListShards` filters. **Found in M2:**
-   - LocalStack 4.14 accepts `ExpectedBucketOwner` but doesn't enforce it: a wrong owner gets 404 rather than 403. So the owner check is only proven on real AWS (M5).
+   - LocalStack 4.14 accepts `ExpectedBucketOwner` but doesn't enforce it: a wrong owner gets 404 rather than 403. So the owner check is only proven on real AWS (M6).
    - Kinesis readback with `AT_SEQUENCE_NUMBER` works.
    - Publishing to SNS FIFO topics works.
    - S3 conditional writes (`IfNoneMatch: '*'`) are refused for an existing key, as on AWS.
@@ -1576,7 +1577,7 @@ Each milestone ends with its exit check passing in CI.
    - `UpdateShardCount` reshards as AWS does: the parent closes, and its children name it as `ParentShardId`.
    **Found before M5:**
    - LocalStack lets a queue be recreated straight after it's deleted; AWS refuses for 60 s (`QueueDeletedRecently`). Taps skip such names (§9.3), which only unit tests can check here.
-4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M5.
+4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M6.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.
 7. **Windows:** WSL is the supported path for 0.1.0. Is native Windows needed?
