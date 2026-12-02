@@ -120,7 +120,7 @@ These are invariants. Each one needs an automated test (§18). Rules R3–R5 are
 
 ### 3.1 Package
 
-dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or later. It is ESM-first, and also ships a CommonJS build for Jest setups that compile to CommonJS.
+dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or later, and runs on Linux, macOS and Windows (natively, or in WSL). It is ESM-first, and also ships a CommonJS build for Jest setups that compile to CommonJS.
 
 | Import | Contents |
 | --- | --- |
@@ -1583,7 +1583,7 @@ Each milestone ends with its exit check passing in CI.
 | **M2** AWS sources + lookups | Resource resolution and ARN guard; command allowlist middleware; Kinesis, SQS, SNS, S3 and DynamoDB puts (S3 and DynamoDB auto-cleanup; ledger descriptors); Kinesis readback; DynamoDB and S3 lookups; `run.aws.config` | LocalStack integration tests for every adapter |
 | **M3** Taps | Tap host; SNS tap (create, lease, lock, heartbeat, warm-up, confirm, FIFO, prefix filter); Kinesis tap (shard selection, read budget, backoff, resharding); ring buffer and near misses; `never`; sweep of taps and ledger (`dye sweep`); `dye tail`; broker with Vitest and Jest setups | Two concurrent processes on one topic both pass on LocalStack; a killed run is cleaned up by sweep; `tail` shows live messages; Vitest workers share one tap through the broker. (Measuring warm-up on real AWS moved to M6.) |
 | **M4** YAML + CLI | Schema (zod → JSON Schema); loader with line/column errors; interpolation; every step type, including `aws`, `run` and nested `eventually`; reserved OpenAPI syntax rejected with a clear message; flows from YAML; `run`, `validate`, `doctor`, `init` (with CI and LocalStack templates); the example IAM policy file; JSON and JUnit reporters; `yamlSuite`; S3 ledger | The README's YAML example runs against LocalStack through the CLI, on GitHub Actions (GitLab CI is checked by the user) |
-| **M5** Observe without creating, EventBridge, alpha | `createTaps` off by default (R9); CloudWatch Logs checkpoints; taps falling back to logs found by read-only discovery; EventBridge sources and rule taps; three permission levels; README, user guide and `SKILL.md`; `0.1.0-alpha.0` ready to publish ([plan](plans/m5.md)) | The packed package installs and passes the smoke test; on LocalStack, an SNS checkpoint with `createTaps` off is seen through its consumer's logs, and EventBridge puts and taps work |
+| **M5** Observe without creating, EventBridge, alpha | `createTaps` off by default (R9); CloudWatch Logs checkpoints; taps falling back to logs found by read-only discovery; EventBridge sources and rule taps; Linux, macOS and Windows; three permission levels; README, user guide and `SKILL.md`; `0.1.0-alpha.0` ready to publish ([plan](plans/m5.md)) | The packed package installs and passes the smoke test; on LocalStack, an SNS checkpoint with `createTaps` off is seen through its consumer's logs, and EventBridge puts and taps work |
 | **M6** Prove + release | Feedback from alphas used on a real pipeline; reference stack; real-AWS e2e suite, including measuring SNS warm-up and comparing Live Tail with `FilterLogEvents`; the IAM levels checked on real AWS; publish 0.1.0 | Reference flow passes on real AWS in TypeScript and YAML |
 
 **0.2:** OpenAPI operation calls in YAML (§8.2), with optional response checking against the schema.
@@ -1638,7 +1638,7 @@ Each milestone ends with its exit check passing in CI.
 4. ~~**Kinesis readback:** should it be on by default? It costs two read calls on the source stream per put.~~ **Settled in M3:** on by default. It is one read per put on the put's own shard, outside the taps' continuous budget, and falls back to local time when throttled; `readback: false` turns it off. Confirm with real-AWS numbers in M6.
 5. **Marker default:** should it be on? Some consumers validate message attributes strictly.
 6. **YAML flows:** should YAML be able to define flows, so YAML-only users can share names? Not in 0.1.0.
-7. **Windows:** WSL is the supported path for 0.1.0. Is native Windows needed?
+7. ~~**Windows:** WSL is the supported path for 0.1.0. Is native Windows needed?~~ **Settled in M5:** yes. 0.1.0 runs natively on Windows, as well as Linux and macOS. CI runs lint, typecheck, unit tests, the build and the smoke test on all three; integration tests run on Linux, since LocalStack needs Linux containers. On Windows, LocalStack runs in WSL2 or Docker Desktop.
 8. ~~**Real-AWS endpoint override:** what is the cleanest way to stop SDK v3 applying `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_*` for real-AWS environments (§5.1)?~~ **Resolved in M1:** the client option `ignoreConfiguredEndpointUrls: true`. An integration test confirms a real-AWS environment never reaches LocalStack, even when `AWS_ENDPOINT_URL` points at it.
 9. **CI runners in a VPC:** confirm which managed options (for example AWS CodeBuild-hosted runners) currently support GitHub Actions and GitLab, for the CI docs.
 

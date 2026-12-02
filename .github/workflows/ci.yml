@@ -14,11 +14,14 @@ concurrency:
 
 jobs:
   check:
-    name: Lint, typecheck, unit tests, build (Node ${{ matrix.node }})
-    runs-on: ubuntu-latest
+    # 0.1.0 supports Linux, macOS and Windows (spec §3.1). The packed package's smoke test runs
+    # everywhere; without LocalStack it skips its dye run check.
+    name: Check (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [22, 24]
     steps:
       - uses: actions/checkout@v7
@@ -31,8 +34,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run smoke
 
   integration:
+    # LocalStack needs Linux containers, which GitHub's macOS and Windows runners can't run.
     name: Integration tests (LocalStack)
     runs-on: ubuntu-latest
     steps:

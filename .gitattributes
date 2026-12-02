@@ -1,0 +1,7 @@
+# LF everywhere, on every platform. Tests compare committed generated files (schema/, docs/iam/)
+# byte for byte, and YAML problems report line numbers, so a Windows checkout must not get CRLF.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.zip binary
+*.gz binary

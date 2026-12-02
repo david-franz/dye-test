@@ -14,23 +14,35 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const root = join(import.meta.dirname, '..')
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx'
 
-function run(command: string, args: string[], cwd: string): string {
+function run(command: string, args: string[], cwd: string, env = process.env): string {
   console.log(`$ ${command} ${args.join(' ')}`)
   try {
     return execFileSync(command, args, {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NO_COLOR: '1' },
+      env: { ...env, NO_COLOR: '1' },
     })
   } catch (error) {
     const { stdout, stderr } = error as { stdout?: string; stderr?: string }
     console.error(stdout ?? '', stderr ?? '')
     throw new Error(`smoke: "${command} ${args.join(' ')}" failed`)
   }
+}
+
+/**
+ * npm, run through Node itself when `npm run smoke` says where npm is, so no shell is involved:
+ * Windows won't spawn npm.cmd without one, and a shell would split paths that contain spaces.
+ */
+function npm(args: string[], cwd: string, env = process.env): string {
+  const cli = process.env.npm_execpath
+  return cli ? run(process.execPath, [cli, ...args], cwd, env) : run('npm', args, cwd, env)
+}
+
+/** A bin the project installed, the way `npx` finds it. */
+function npx(args: string[], cwd: string, env = process.env): string {
+  return npm(['exec', '--no', '--', ...args], cwd, env)
 }
 
 function check(condition: unknown, message: string): void {
@@ -68,12 +80,12 @@ if (!existsSync(join(root, 'dist', 'cli.mjs'))) {
 }
 const dir = await mkdtemp(join(tmpdir(), 'dye-test-smoke-'))
 try {
-  const packed = run(npm, ['pack', '--pack-destination', dir, '--silent'], root).trim()
+  const packed = npm(['pack', '--pack-destination', dir, '--silent'], root).trim()
   const tarball = join(dir, packed.split('\n').at(-1) ?? '')
   const project = join(dir, 'project')
   await mkdir(project)
   await writeFile(join(project, 'package.json'), '{ "name": "smoke", "private": true }\n')
-  run(npm, ['install', '--no-audit', '--no-fund', tarball], project)
+  npm(['install', '--no-audit', '--no-fund', tarball], project)
   check(
     existsSync(join(project, 'node_modules', '.bin', 'dye')),
     'the dye and dye-test bins are installed',
@@ -114,20 +126,20 @@ try {
   // No ~/.aws here: init offers LocalStack only, as on a machine with no AWS profiles.
   const home = join(dir, 'home')
   await mkdir(home)
-  const env = { ...process.env, HOME: home, AWS_CONFIG_FILE: join(home, 'none') }
-  execFileSync(npx, ['dye-test', 'init', '--yes'], { cwd: project, env, stdio: 'pipe' })
+  const env = { ...process.env, HOME: home, USERPROFILE: home, AWS_CONFIG_FILE: join(home, 'none') }
+  npx(['dye-test', 'init', '--yes'], project, env)
   check(existsSync(join(project, 'dye.config.ts')), 'init --yes writes dye.config.ts')
   check(
     existsSync(join(project, 'e2e', 'example.dye.yaml')),
     'init --yes writes an example scenario',
   )
-  check(run(npx, ['dye', 'validate'], project).includes('1 scenario valid.'), 'dye validate passes')
+  check(npx(['dye', 'validate'], project).includes('1 scenario valid.'), 'dye validate passes')
 
   const endpoint = process.env.AWS_ENDPOINT_URL ?? 'http://localhost:4566'
   if (await localstackUp(endpoint)) {
     console.log(`\na scenario against LocalStack at ${endpoint}`)
     await writeFile(join(project, 'e2e', 'smoke.dye.yaml'), SMOKE_SCENARIO)
-    const out = run(npx, ['dye', 'run', 'e2e/smoke.dye.yaml', '--env', 'local'], project)
+    const out = npx(['dye', 'run', 'e2e/smoke.dye.yaml', '--env', 'local'], project)
     check(out.includes('1 scenario: 1 passed'), 'dye run passes: bucket, put, reach, cleanup')
   } else {
     console.log(`\nLocalStack isn't reachable at ${endpoint}: skipped the dye run check.`)
