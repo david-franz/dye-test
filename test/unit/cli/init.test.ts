@@ -9,7 +9,7 @@ import { EXAMPLE_ACCOUNT, IAM_LEVELS, iamPolicyTemplate } from '../../../src/cli
 import { clearConfigCache, loadConfig } from '../../../src/core/config/load'
 import { DyeConfigError } from '../../../src/core/errors'
 import { parseScenario } from '../../../src/yaml/load'
-import { makeTempDir, type TempDir } from '../../helpers/temp'
+import { makeTempDir, repoModule, type TempDir } from '../../helpers/temp'
 
 const ROOT = join(import.meta.dirname, '..', '..', '..')
 let dir: TempDir
@@ -72,7 +72,10 @@ const exists = (path: string) =>
 
 /** Loads the config init wrote, with `dye-test` pointing at this checkout. */
 async function loadWritten() {
-  const text = (await read('dye.config.ts')).replace("from 'dye-test'", `from '${ROOT}/src/index'`)
+  const text = (await read('dye.config.ts')).replace(
+    "from 'dye-test'",
+    `from ${repoModule('src/index')}`,
+  )
   const file = join(dir.path, 'checked.config.ts')
   await writeFile(file, text)
   return (await loadConfig({ file })).config

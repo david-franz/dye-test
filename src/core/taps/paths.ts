@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { homedir, hostname } from 'node:os'
-import { join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 
 /**
  * dye-test's machine-wide cache directory, which holds tap lock files (spec §4.1, §9.3).
@@ -12,11 +12,11 @@ export function cacheDir(
 ): string {
   if (env.DYE_CACHE_DIR) return env.DYE_CACHE_DIR
   const home = env.HOME || env.USERPROFILE || homedir()
-  if (platform === 'darwin') return join(home, 'Library', 'Caches', 'dye-test')
+  if (platform === 'darwin') return posix.join(home, 'Library', 'Caches', 'dye-test')
   if (platform === 'win32') {
-    return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'dye-test', 'Cache')
+    return win32.join(env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local'), 'dye-test', 'Cache')
   }
-  return join(env.XDG_CACHE_HOME || join(home, '.cache'), 'dye-test')
+  return posix.join(env.XDG_CACHE_HOME || posix.join(home, '.cache'), 'dye-test')
 }
 
 export function locksDir(env: NodeJS.ProcessEnv = process.env): string {

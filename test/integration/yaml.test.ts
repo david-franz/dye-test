@@ -17,7 +17,7 @@ import { runScenario, type ScenarioResult } from '../../src/yaml/interpret'
 import { loadScenario } from '../../src/yaml/load'
 import { endpoint, localstackResources, plain, REGION } from '../helpers/localstack'
 import { type StubServer, startStubServer } from '../helpers/stub-server'
-import { configSource, makeTempDir, type TempDir } from '../helpers/temp'
+import { configSource, makeTempDir, repoModule, type TempDir } from '../helpers/temp'
 
 const res = localstackResources('yaml')
 let dir: TempDir
@@ -61,7 +61,7 @@ beforeAll(async () => {
   dir = await makeTempDir()
   await dir.write(
     'fixtures.ts',
-    `import { defineFixture } from '${process.cwd()}/src/index'
+    `import { defineFixture } from ${repoModule('src/index')}
 export const sku = defineFixture('sku', {
   create: async ({ api }, params: { stock: number }) => {
     const res = await api.inventory.post('/skus', { stock: params.stock })

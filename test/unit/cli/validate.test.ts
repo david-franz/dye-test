@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { validate } from '../../../src/cli/commands/validate'
 import { clearConfigCache } from '../../../src/core/config/load'
-import { BASIC_CONFIG, configSource, makeTempDir, type TempDir } from '../../helpers/temp'
+import {
+  BASIC_CONFIG,
+  configSource,
+  makeTempDir,
+  repoModule,
+  type TempDir,
+} from '../../helpers/temp'
 
 let dir: TempDir
 beforeEach(async () => {
@@ -102,8 +108,8 @@ describe('dye validate', () => {
   it("uses the config's scenarios globs, and checks flow names against its flows", async () => {
     await dir.write(
       'flows.ts',
-      `import { defineFlow } from '${process.cwd()}/src/index'
-import { sns } from '${process.cwd()}/src/aws/index'
+      `import { defineFlow } from ${repoModule('src/index')}
+import { sns } from ${repoModule('src/aws/index')}
 export const orders = defineFlow('orders', { sources: { events: sns.topic('events') } })
 `,
     )

@@ -69,6 +69,13 @@ describe('paths', () => {
     expect(cacheDir({ HOME: '/home/me' }, 'linux')).toBe('/home/me/.cache/dye-test')
     expect(cacheDir({ HOME: '/home/me', XDG_CACHE_HOME: '/c' }, 'linux')).toBe('/c/dye-test')
     expect(cacheDir({ DYE_CACHE_DIR: '/tmp/x' }, 'linux')).toBe('/tmp/x')
+    // Each platform's own separators, whatever machine the test runs on.
+    expect(cacheDir({ LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' }, 'win32')).toBe(
+      'C:\\Users\\me\\AppData\\Local\\dye-test\\Cache',
+    )
+    expect(cacheDir({ USERPROFILE: 'C:\\Users\\me' }, 'win32')).toBe(
+      'C:\\Users\\me\\AppData\\Local\\dye-test\\Cache',
+    )
   })
 
   it('tags hosts with 6 stable base36 characters', () => {

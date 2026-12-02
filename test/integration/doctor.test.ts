@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { spawnChild } from '../helpers/children'
 import { endpoint, localstackResources, plain, REGION } from '../helpers/localstack'
 import { type StubServer, startStubServer } from '../helpers/stub-server'
-import { configSource, makeTempDir, type TempDir } from '../helpers/temp'
+import { configSource, makeTempDir, repoModule, type TempDir } from '../helpers/temp'
 
 const ROOT = join(import.meta.dirname, '..', '..')
 const res = localstackResources('doctor')
@@ -49,8 +49,8 @@ config.apis = {
   await dir.write('dye.config.ts', config)
   await dir.write(
     'flows/orders.ts',
-    `import { defineFlow } from '${ROOT}/src/index'
-import { dynamodb, kinesis, s3, sns, sqs } from '${ROOT}/src/aws/index'
+    `import { defineFlow } from ${repoModule('src/index')}
+import { dynamodb, kinesis, s3, sns, sqs } from ${repoModule('src/aws/index')}
 
 export const orders = defineFlow('orders', {
   sources: {

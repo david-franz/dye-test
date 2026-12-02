@@ -36,3 +36,15 @@ export const BASIC_CONFIG = {
   defaultEnvironment: 'local',
   allowedAccounts: ['111111111111'],
 }
+
+/** This checkout's root. */
+const REPO = join(import.meta.dirname, '..', '..')
+
+/**
+ * A quoted module specifier for a file in this checkout, to write into generated source:
+ * `import { x } from ${repoModule('src/index')}`. Forward slashes, because a Windows path's
+ * backslashes would read as escape sequences inside a string literal (`D:\a\dye` → `D:adye`).
+ */
+export function repoModule(path: string): string {
+  return JSON.stringify(join(REPO, path).replaceAll('\\', '/'))
+}
