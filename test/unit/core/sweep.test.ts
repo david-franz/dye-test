@@ -7,7 +7,7 @@ import { createLogger } from '../../../src/core/log'
 import { type Session, SessionCache } from '../../../src/core/session'
 import { autoSweep, formatSweep, type SweepDeps, sweep } from '../../../src/core/sweep'
 import type { SweepFilter, TapAdapter } from '../../../src/core/taps/types'
-import { fakeConnector } from '../../helpers/fake-connector'
+import { fakeConnector, memoryLedgerStore } from '../../helpers/fake-connector'
 import { configSource, makeTempDir, type TempDir } from '../../helpers/temp'
 
 let dir: TempDir
@@ -19,7 +19,10 @@ afterEach(async () => {
   await dir.remove()
 })
 
-async function session(extra: Record<string, unknown> = {}): Promise<Session> {
+async function session(
+  extra: Record<string, unknown> = {},
+  connector = fakeConnector(),
+): Promise<Session> {
   const config = {
     environments: { local: { region: 'us-east-1', localstack: true } },
     defaultEnvironment: 'local',
@@ -27,7 +30,7 @@ async function session(extra: Record<string, unknown> = {}): Promise<Session> {
     ...extra,
   }
   const file = await dir.write('dye.config.ts', configSource(config))
-  return new SessionCache(fakeConnector()).get({
+  return new SessionCache(connector).get({
     configFile: file,
     processEnv: { DYE_OWNER: 'tester', DYE_CACHE_DIR: dir.path },
     log: createLogger('silent'),
@@ -100,6 +103,53 @@ describe('sweep', () => {
       'removed      tap dyetest-tester-x-0 (idle 3h)',
       'replayed     ledger of run tester-old (1 entry)',
     ])
+  })
+
+  it("replays dead runs' ledgers from the shared store, once each", async () => {
+    const store = memoryLedgerStore()
+    const s = await session(
+      { ledger: { s3: { bucket: 'ci-ledger' } } },
+      fakeConnector({ ledgerStore: store }),
+    )
+    const document = (runId: string, owner: string, ageMs: number) =>
+      JSON.stringify({
+        version: 1,
+        runId,
+        done: [],
+        entries: [
+          {
+            type: 'entry',
+            id: 'e1',
+            runId,
+            owner,
+            environment: 'local',
+            kind: 'aws',
+            name: 's3.DeleteObject',
+            data: { service: 's3', command: 'DeleteObject', input: { Bucket: 'b', Key: runId } },
+            createdAt: Date.now() - ageMs,
+          },
+        ],
+      })
+    // Another CI job's dead run; a live one; someone else's; and one that died on this machine too.
+    store.documents.set('tester-elsewhere', document('tester-elsewhere', 'tester', 2 * 3_600_000))
+    store.documents.set('tester-live', document('tester-live', 'tester', 60_000))
+    store.documents.set('other-dead', document('other-dead', 'other', 2 * 3_600_000))
+    store.documents.set('tester-here', document('tester-here', 'tester', 2 * 3_600_000))
+    await ledger('tester-here', 'tester', 2 * 3_600_000)
+
+    const replayed: CleanupDescriptor[] = []
+    const report = await sweep(s, deps([], replayed), { ledgerOnly: true })
+    expect(store.settings).toEqual({ bucket: 'ci-ledger', prefix: 'dye-test/ledger' })
+    expect(report.ledgers.map((l) => [l.runId, l.status]).sort()).toEqual([
+      ['tester-elsewhere', 'replayed'],
+      ['tester-here', 'replayed'],
+    ])
+    expect(replayed.map((d) => (d.input as { Key: string }).Key).sort()).toEqual([
+      'tester-elsewhere',
+      'tester-here',
+    ])
+    expect([...store.documents.keys()].sort()).toEqual(['other-dead', 'tester-live'])
+    expect(await readdir(join(dir.path, '.dye', 'ledger'))).toEqual([])
   })
 
   it('lists without replaying on a dry run, and takes an explicit age', async () => {

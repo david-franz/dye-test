@@ -2,6 +2,7 @@ import { appendFile, mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { CleanupDescriptor } from '../adapters'
 import { errorSummary } from '../errors'
+import type { SharedLedgerStore } from '../ports'
 import type { Fixture, FixtureContext, Json } from './fixture'
 import { type HttpCleanup, isHttpCleanup } from './http'
 
@@ -35,18 +36,41 @@ export interface LedgerMeta {
   environment: string
 }
 
-/** Writes one run's ledger. Creates the file on first use, so runs with nothing to clean leave none. */
+/** A run's ledger in the shared store: every entry, and the ids of those completed. */
+interface SharedLedgerDocument {
+  version: 1
+  runId: string
+  entries: LedgerEntry[]
+  done: string[]
+}
+
+/** Copies a run's ledger to a shared store as it changes (spec §11.2). */
+export interface LedgerMirror {
+  store: SharedLedgerStore
+  /** A failed copy doesn't fail the run: the local ledger still has everything. */
+  onError: (error: unknown) => void
+}
+
+/**
+ * Writes one run's ledger. Creates the file on first use, so runs with nothing to clean leave none.
+ * With a mirror, the shared copy is replaced after each change and removed with the file.
+ */
 export class LocalLedger {
   readonly file: string
   readonly #dir: string
   readonly #meta: LedgerMeta
   readonly #pending = new Set<string>()
+  readonly #entries: LedgerEntry[] = []
+  readonly #done: string[] = []
+  readonly #mirror: LedgerMirror | undefined
+  #mirrorFailed = false
   #count = 0
   #writes: Promise<void> = Promise.resolve()
 
-  constructor(dir: string, meta: LedgerMeta) {
+  constructor(dir: string, meta: LedgerMeta, mirror?: LedgerMirror) {
     this.#dir = dir
     this.#meta = meta
+    this.#mirror = mirror
     this.file = join(dir, `${meta.runId}.jsonl`)
   }
 
@@ -68,12 +92,14 @@ export class LocalLedger {
       createdAt: now,
     }
     this.#pending.add(id)
+    this.#entries.push(entry)
     await this.#append(entry)
     return id
   }
 
   async done(id: string, now = Date.now()): Promise<void> {
     this.#pending.delete(id)
+    this.#done.push(id)
     const line: DoneLine = { type: 'done', id, at: now }
     await this.#append(line)
   }
@@ -88,26 +114,125 @@ export class LocalLedger {
     if (this.#count === 0) return false
     if (this.#pending.size > 0) return true
     await rm(this.file, { force: true })
+    await this.#mirrored(() => this.#mirror?.store.remove(this.#meta.runId))
     return false
   }
 
   #append(line: LedgerEntry | DoneLine): Promise<void> {
-    // Serialise writes so lines never interleave.
+    // Serialise writes so lines never interleave, and the shared copy is never older than a
+    // previous one.
     this.#writes = this.#writes.then(async () => {
       await mkdir(this.#dir, { recursive: true })
       await appendFile(this.file, `${JSON.stringify(line)}\n`)
+      await this.#mirrored(() =>
+        this.#mirror?.store.write(
+          this.#meta.runId,
+          sharedDocument(this.#meta.runId, this.#entries, this.#done),
+        ),
+      )
     })
     return this.#writes
   }
+
+  async #mirrored(write: () => Promise<void> | undefined): Promise<void> {
+    if (!this.#mirror) return
+    try {
+      await write()
+    } catch (error) {
+      // Once is enough: every later write would fail the same way.
+      if (!this.#mirrorFailed) this.#mirror.onError(error)
+      this.#mirrorFailed = true
+    }
+  }
+}
+
+function sharedDocument(runId: string, entries: LedgerEntry[], done: string[]): string {
+  const document: SharedLedgerDocument = { version: 1, runId, entries, done }
+  return `${JSON.stringify(document)}\n`
 }
 
 export interface LedgerFile {
   runId: string
+  /** Where it is: a local path, or the shared store's location and the run id. */
   file: string
   /** Entries without a matching `done` line. */
   pending: LedgerEntry[]
   /** The earliest entry, for age checks. */
   createdAt: number
+  /** How replay records progress. Default: append `done` lines to the local file, then delete it. */
+  persist?: LedgerPersistence
+}
+
+/** Records a replay's progress where the ledger is kept. */
+export interface LedgerPersistence {
+  markDone(ids: readonly string[]): Promise<void>
+  /** Everything is cleaned up. */
+  remove(): Promise<void>
+}
+
+function localPersistence(file: string): LedgerPersistence {
+  return {
+    async markDone(ids) {
+      const at = Date.now()
+      const lines = ids.map((id) => JSON.stringify({ type: 'done', id, at }))
+      await appendFile(file, `${lines.join('\n')}\n`)
+    },
+    remove: () => rm(file, { force: true }),
+  }
+}
+
+/**
+ * Ledgers in the shared store (spec §11.2). Documents that aren't ledgers are skipped, so the
+ * prefix can be shared with other files.
+ */
+export async function readSharedLedgers(store: SharedLedgerStore): Promise<LedgerFile[]> {
+  const files: LedgerFile[] = []
+  for (const { runId, body } of await store.list()) {
+    let document: SharedLedgerDocument
+    try {
+      document = JSON.parse(body)
+    } catch {
+      continue
+    }
+    if (document?.version !== 1 || !Array.isArray(document.entries)) continue
+    const done = new Set(document.done ?? [])
+    files.push({
+      runId,
+      file: `${store.location}${runId}.json`,
+      pending: document.entries.filter((e) => !done.has(e.id)),
+      createdAt: Math.min(...document.entries.map((e) => e.createdAt), Number.POSITIVE_INFINITY),
+      persist: {
+        async markDone(ids) {
+          for (const id of ids) done.add(id)
+          await store.write(runId, sharedDocument(runId, document.entries, [...done]))
+        },
+        remove: () => store.remove(runId),
+      },
+    })
+  }
+  return files
+}
+
+/**
+ * A ledger found both on this machine and in the shared store (a run that died here): replayed
+ * once, from the local file, with progress recorded in both places.
+ */
+export function mergeLedgers(local: LedgerFile, shared: LedgerFile): LedgerFile {
+  const a = local.persist ?? localPersistence(local.file)
+  const b = shared.persist ?? localPersistence(shared.file)
+  return {
+    ...local,
+    persist: {
+      async markDone(ids) {
+        await a.markDone(ids)
+        await b.markDone(ids)
+      },
+      async remove() {
+        await a.remove()
+        await b.remove()
+      },
+    },
+  }
 }
 
 /** Reads every ledger under `dir`. Unreadable trailing lines (a crash mid-write) are skipped. */
@@ -226,10 +351,8 @@ export async function replayLedger(
       results.push({ runId: ledger.runId, entry, status: 'failed', error: errorSummary(error) })
     }
   }
-  if (done.length > 0) {
-    const lines = done.map((id) => JSON.stringify({ type: 'done', id, at: Date.now() })).join('\n')
-    await appendFile(ledger.file, `${lines}\n`)
-  }
-  if (done.length === ledger.pending.length) await rm(ledger.file, { force: true })
+  const persist = ledger.persist ?? localPersistence(ledger.file)
+  if (done.length === ledger.pending.length) await persist.remove()
+  else if (done.length > 0) await persist.markDone(done)
   return results
 }

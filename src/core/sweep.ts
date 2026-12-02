@@ -5,11 +5,19 @@ import type { AdapterContext, CleanupDescriptor, Resolved, TapCheckpoint } from 
 import type { FixtureContext } from './cleanup/fixture'
 import { loadFixtureRegistry } from './cleanup/fixture-registry'
 import { runHttpCleanup } from './cleanup/http'
-import { findStaleLedgers, type ReplayResult, replayLedger } from './cleanup/ledger'
+import {
+  findStaleLedgers,
+  type LedgerFile,
+  mergeLedgers,
+  type ReplayResult,
+  readSharedLedgers,
+  replayLedger,
+} from './cleanup/ledger'
 import { dyeDir } from './config/local'
 import { DEFAULTS } from './defaults'
 import { DyeConfigError, errorSummary } from './errors'
 import { loadFlowRegistry } from './flow-registry'
+import { sharedLedgerStore } from './runs'
 import { buildApis, type Session } from './session'
 import { heldByLiveProcess, sweepLocks } from './taps/locks'
 import { locksDir } from './taps/paths'
@@ -130,9 +138,7 @@ async function sweepLedgers(
     (config.sweep?.maxAge !== undefined
       ? parseDuration(config.sweep.maxAge, 'sweep.maxAge')
       : DEFAULTS.ledgerMaxAgeMs)
-  const ledgers = (
-    await findStaleLedgers(join(dyeDir(session.loaded.root), 'ledger'), { olderThanMs: maxAge })
-  ).filter(
+  const ledgers = (await staleLedgers(session, maxAge)).filter(
     (ledger) =>
       options.allOwners ||
       ledger.pending.every(
@@ -169,6 +175,26 @@ async function sweepLedgers(
     })
   }
   return out
+}
+
+/**
+ * Dead runs' ledgers: this machine's, and with `ledger.s3` the shared store's too (spec §11.2). A
+ * run in both is one ledger, replayed from here and recorded in both places.
+ */
+async function staleLedgers(session: Session, maxAgeMs: number): Promise<LedgerFile[]> {
+  const local = await findStaleLedgers(join(dyeDir(session.loaded.root), 'ledger'), {
+    olderThanMs: maxAgeMs,
+  })
+  const store = sharedLedgerStore(session)
+  if (!store) return local
+  const now = Date.now()
+  const byRun = new Map(local.map((ledger) => [ledger.runId, ledger]))
+  for (const shared of await readSharedLedgers(store)) {
+    if (shared.pending.length === 0 || now - shared.createdAt < maxAgeMs) continue
+    const here = byRun.get(shared.runId)
+    byRun.set(shared.runId, here ? mergeLedgers(here, shared) : shared)
+  }
+  return [...byRun.values()].sort((a, b) => a.createdAt - b.createdAt)
 }
 
 /** A tap host context for sweeping, with no host behind it. */

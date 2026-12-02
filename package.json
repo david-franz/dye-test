@@ -75,6 +75,14 @@
     "localstack:down": "docker compose down",
     "changeset": "changeset"
   },
+  "peerDependencies": {
+    "vitest": ">=3.2.0"
+  },
+  "peerDependenciesMeta": {
+    "vitest": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@arethetypeswrong/core": "^0.18.5",
     "@biomejs/biome": "^2.6.9",

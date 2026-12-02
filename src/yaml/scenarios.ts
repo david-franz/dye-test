@@ -80,3 +80,16 @@ export function checkFlowNames(
   }
   return problems
 }
+
+/** Scenarios with every tag asked for, and a name containing `grep` (spec §13.2). */
+export function selectScenarios(
+  scenarios: readonly LoadedScenario[],
+  filters: { tags: readonly string[]; grep?: string },
+): LoadedScenario[] {
+  const grep = filters.grep?.toLowerCase()
+  return scenarios.filter(
+    (s) =>
+      filters.tags.every((tag) => s.tags.includes(tag)) &&
+      (grep === undefined || s.name.toLowerCase().includes(grep)),
+  )
+}

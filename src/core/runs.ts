@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { dyeDir } from './config/local'
 import type { Flow } from './flow'
-import type { Vars } from './ports'
+import type { SharedLedgerStore, Vars } from './ports'
 import type { DyeSpec } from './run/ids'
 import type { RunInit } from './run/run'
 import { buildApis, type Session } from './session'
@@ -44,6 +44,7 @@ export function runInitFor(session: Session, request: RunRequest): RunInit {
     taps: tapsFor(session),
     ...(request.flow ? { flow: request.flow } : {}),
     ledgerDir: join(dyeDir(session.loaded.root), 'ledger'),
+    ...sharedLedgerFor(session),
     log: session.log,
     ...(config.cleanupFailures ? { cleanupFailures: config.cleanupFailures } : {}),
     ...(config.defaults?.cleanupTimeout !== undefined
@@ -55,6 +56,34 @@ export function runInitFor(session: Session, request: RunRequest): RunInit {
     ...(request.dyes ? { dyes: request.dyes } : {}),
     ...(config.dye ? { dyeSpec: config.dye } : {}),
   }
+}
+
+/** Where the S3 ledger goes when the config doesn't say (spec §11.2). */
+export const DEFAULT_LEDGER_PREFIX = 'dye-test/ledger'
+
+const ledgers = new WeakMap<Session, SharedLedgerStore | undefined>()
+
+/** The session's shared ledger store, for config `ledger.s3`; one per session. */
+export function sharedLedgerStore(session: Session): SharedLedgerStore | undefined {
+  if (!ledgers.has(session)) {
+    const s3 = session.loaded.config.ledger?.s3
+    const create = session.connection.createLedgerStore
+    ledgers.set(
+      session,
+      s3 && create
+        ? create.call(session.connection, {
+            bucket: s3.bucket,
+            prefix: s3.prefix ?? DEFAULT_LEDGER_PREFIX,
+          })
+        : undefined,
+    )
+  }
+  return ledgers.get(session)
+}
+
+function sharedLedgerFor(session: Session): { sharedLedger?: SharedLedgerStore } {
+  const store = sharedLedgerStore(session)
+  return store ? { sharedLedger: store } : {}
 }
 
 const services = new WeakMap<Session, TapService>()

@@ -124,7 +124,7 @@ dye-test is one npm package, `dye-test`, licensed MIT. It requires Node.js 22 or
 | --- | --- |
 | `dye-test` | `defineConfig`, `defineFlow`, `defineFixture`, `dye`, types and errors. The core behind it is cloud-neutral; this entry wires in the AWS credential provider and account guard. |
 | `dye-test/aws` | Adapter factories: `kinesis`, `sns`, `sqs`, `s3`, `dynamodb`. |
-| `dye-test/vitest` | `yamlSuite()` (§7.11). |
+| `dye-test/vitest` | `yamlSuite()` (§7.11). Vitest is an optional peer dependency (3.2 or later), needed only for this import and `dye-test/vitest/setup`. |
 | `dye-test/vitest/setup` | Vitest `globalSetup` module (§7.11). |
 | `dye-test/jest/setup`, `dye-test/jest/teardown` | Jest `globalSetup` and `globalTeardown` modules. |
 | `dye-test/schema/scenario.json` | The JSON Schema for YAML scenarios (§8.6). |
@@ -740,7 +740,11 @@ Every error extends `DyeError`, and its `message` includes the run's trace summa
   - start the broker (§9.2), which the Vitest setup's returned teardown and `dye-test/jest/teardown` stop.
 
   Without the setup, each worker process hosts its own taps. That works, but creates one tap queue per worker per topic.
-- **`yamlSuite(globs)`** (`dye-test/vitest`) registers each YAML scenario as a Vitest test, so YAML and TypeScript tests share one invocation, one broker and one report.
+- **`yamlSuite(globs?, { tags?, grep?, vars? })`** (`dye-test/vitest`) registers each YAML scenario as a Vitest test, so YAML and TypeScript tests share one invocation, one broker and one report.
+  - It reads the disk, so a test file awaits it at the top level: `await yamlSuite('e2e/**/*.dye.yaml')`. Without globs it uses the config's `scenarios`. This works in both the forks and threads pools.
+  - Tests are grouped by file and named after the scenario. A file that isn't valid becomes a failing test listing its problems; a scenario for other `environments` is skipped.
+  - Each test's timeout is the scenario's run timeout plus the cleanup budget and a margin, so the runner's own `testTimeout` doesn't cut cleanup short.
+  - With `report.dir`, each scenario writes its JSON report, as under `dye run`.
 
 ---
 
@@ -1130,7 +1134,10 @@ Each step adds a trace entry: `{ id, kind, label, status, startedAt, endedAt, at
   - `aws`: a command descriptor, for example `s3 DeleteObject { Bucket, Key, VersionId }`.
   - `http`: an inline YAML fixture's delete request, already interpolated (§8.3).
 - **Local ledger:** `.dye/ledger/<runId>.jsonl`, one file per run, so parallel workers never share a file. The file is deleted once every entry has completed.
-- **Shared ledger (optional):** with `ledger.s3`, entries are also written to `<prefix>/<runId>.json`, so a later CI job can sweep what a crashed CI job left behind. The bucket is test infrastructure, not part of the system under test.
+- **Shared ledger (optional):** with `ledger.s3`, each run's ledger is also kept at `<prefix>/<runId>.json` (default prefix `dye-test/ledger`), so a later CI job can sweep what a crashed CI job left behind. The bucket is test infrastructure, not part of the system under test.
+  - **Writing:** the document (`{ version: 1, runId, entries, done }`) is replaced after each entry is recorded or completed, and deleted when the run finishes clean. A failed write is a warning, once per run: the local ledger still has everything.
+  - **Reading:** `dye sweep` (and the automatic sweep with `sweep.auto: 'all'`) reads every document under the prefix and applies the same owner, environment and age rules as for local ledgers. A run found both locally and in S3 is replayed once, and progress is recorded in both.
+  - **Its client** is separate from the adapters' and may only send `PutObject`, `GetObject`, `DeleteObject` and `ListObjectsV2`, on the ledger bucket and under the prefix.
 - **Fixture requirements:** fixture `data` must be JSON-serialisable, and `delete` must work from `data` and its context alone, with no closures over the run.
 
 ### 11.3 Sweep

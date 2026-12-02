@@ -25,7 +25,7 @@ npm run localstack:down
 
 Set `AWS_ENDPOINT_URL` if LocalStack is somewhere other than `http://localhost:4566`.
 
-If integration tests start timing out across the board, including ones that only call STS, restart LocalStack (`npm run localstack:down && npm run localstack:up`). A LocalStack that has been up for hours and has served many aborted long polls can stall; a fresh one runs the suite in about 10 s.
+If integration tests start timing out across the board, including ones that only call STS, restart LocalStack (`npm run localstack:down && npm run localstack:up`). A LocalStack that has been up for hours and has served many aborted long polls can stall; a fresh one runs the suite in about 30 s.
 
 ## Scripts
 
@@ -37,6 +37,7 @@ If integration tests start timing out across the board, including ones that only
 | `npm run lint` / `npm run lint:fix` | Biome lint and format check / apply fixes |
 | `npm test` / `npm run test:watch` | Unit tests |
 | `npm run test:integration` | Integration tests (needs LocalStack) |
+| `npm run schema` | Regenerates the committed `schema/scenario.json` and `docs/iam/dye-test-policy.json`; unit tests fail when either is stale |
 
 ## Rules worth knowing
 

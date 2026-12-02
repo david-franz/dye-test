@@ -36,7 +36,7 @@ import type { CheckpointMap, Flow, NoRefs, SourceMap } from '../flow'
 import { createLogger, type Logger } from '../log'
 import { show } from '../match/matcher'
 import { formatPath, parsePath } from '../match/path'
-import type { EnvInfo, Vars } from '../ports'
+import type { EnvInfo, SharedLedgerStore, Vars } from '../ports'
 import {
   collectMatches,
   describeMiss,
@@ -242,6 +242,8 @@ export interface RunInit {
   within?: Duration
   /** Where to write the ledger. Without it, nothing survives a crash (unit tests). */
   ledgerDir?: string
+  /** Where the ledger is also copied, for config `ledger.s3` (spec §11.2). */
+  sharedLedger?: SharedLedgerStore
   /** Fail a passing test when cleanup fails, or just warn (default). */
   cleanupFailures?: 'warn' | 'fail'
   /** The whole cleanup's time budget. Default 2m; each entry also has 30s. */
@@ -325,8 +327,21 @@ class RunContext implements Run {
       allowedAccounts: this.environment.accountId ? [this.environment.accountId] : [],
       resolved: new Map(),
     }
+    const shared = init.sharedLedger
     this.ledger = init.ledgerDir
-      ? new LocalLedger(init.ledgerDir, { runId: id, owner, environment: this.environment.name })
+      ? new LocalLedger(
+          init.ledgerDir,
+          { runId: id, owner, environment: this.environment.name },
+          shared
+            ? {
+                store: shared,
+                onError: (error) =>
+                  this.log.warn(
+                    `couldn't copy the ledger to ${shared.location}, so only this machine can sweep this run: ${errorSummary(error)}`,
+                  ),
+              }
+            : undefined,
+        )
       : undefined
 
     const bound: Pick<HttpClientInit, 'marker' | 'signal' | 'recorder'> = {

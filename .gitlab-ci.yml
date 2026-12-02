@@ -1,0 +1,35 @@
+# GitLab CI for dye-test: the same jobs as .github/workflows/ci.yml (spec §16.2, §19).
+
+default:
+  image: node:24
+  cache:
+    key:
+      files: [package-lock.json]
+    paths: [.npm/]
+  before_script:
+    - npm ci --cache .npm --prefer-offline
+
+check:
+  image: node:${NODE}
+  parallel:
+    matrix:
+      - NODE: ["22", "24"]
+  script:
+    - npm run lint
+    - npm run typecheck
+    - npm test
+    - npm run build
+
+integration:
+  services:
+    # Pinned to a 4.x tag: LocalStack releases from 2026.03 onwards need an auth token.
+    - name: localstack/localstack:4.14.0
+      alias: localstack
+      variables:
+        SERVICES: sts,sqs,sns,kinesis,s3,dynamodb
+  variables:
+    # The integration tests, and the dye processes they start, find LocalStack here.
+    AWS_ENDPOINT_URL: http://localstack:4566
+  script:
+    - timeout 120 sh -c 'until curl -sf "$AWS_ENDPOINT_URL/_localstack/health"; do sleep 2; done'
+    - npm run test:integration

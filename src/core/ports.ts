@@ -60,6 +60,21 @@ export interface Connection {
   /** Config for any AWS SDK v3 client: `new XClient(run.aws.config)`. */
   awsConfig: Record<string, unknown>
   createSigner(options?: { service?: string; region?: string }): RequestSigner
+  /** The shared ledger (spec §11.2), for config `ledger.s3`. Absent: no shared ledger. */
+  createLedgerStore?(settings: { bucket: string; prefix: string }): SharedLedgerStore
+}
+
+/**
+ * Where runs' ledgers are copied so that a later process, such as the next CI job, can sweep what a
+ * crashed one left behind (spec §11.2). One document per run, replaced as the run goes.
+ */
+export interface SharedLedgerStore {
+  /** For messages: `s3://bucket/prefix/`. */
+  readonly location: string
+  write(runId: string, body: string): Promise<void>
+  remove(runId: string): Promise<void>
+  /** Every stored ledger. */
+  list(): Promise<{ runId: string; body: string }[]>
 }
 
 export interface EnvironmentConnector {

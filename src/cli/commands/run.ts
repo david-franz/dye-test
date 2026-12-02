@@ -17,7 +17,10 @@ import {
   loadScenarioFile,
   type Problem,
 } from '../../yaml/load'
-import { checkFlowNames, findScenarioFiles } from '../../yaml/scenarios'
+import { checkFlowNames, findScenarioFiles, selectScenarios } from '../../yaml/scenarios'
+
+export { selectScenarios }
+
 import type { CliIo } from '../io'
 import { type GlobalOptions, sessionRequest } from './env'
 
@@ -104,19 +107,6 @@ export function parseRunOptions(options: RunCommandOptions, env: NodeJS.ProcessE
     bail: options.bail ?? false,
     trace,
   }
-}
-
-/** Scenarios with every tag asked for, and a name containing `grep` (spec §13.2). */
-export function selectScenarios(
-  scenarios: readonly LoadedScenario[],
-  filters: { tags: readonly string[]; grep?: string },
-): LoadedScenario[] {
-  const grep = filters.grep?.toLowerCase()
-  return scenarios.filter(
-    (s) =>
-      filters.tags.every((tag) => s.tags.includes(tag)) &&
-      (grep === undefined || s.name.toLowerCase().includes(grep)),
-  )
 }
 
 /**
